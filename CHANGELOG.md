@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.9
+
+- `--mailbox URL --mailbox-address ADDRESS` let the agent read a test
+  mailbox (Mailpit) next to the target and pass its mail to the engine, so
+  password reset and one-time-code flows can be tested with a hosted engine.
+  Only mail that arrives during the scan for that address is sent.
+  `{level}` in the address stands for a number in the URL.
+
 ## 0.2.8
 
 - A batch of requests runs requests without a session again. Each one gets

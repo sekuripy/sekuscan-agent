@@ -96,6 +96,8 @@ class EngineClient:
         self.api_key = api_key
         self.run_id: Optional[str] = None
         self.run_token: Optional[str] = None
+        #: Set by the CLI when the operator names a mailbox (see agent/mailbox.py).
+        self.mail_relay: Optional[Any] = None
         self._timeout = timeout
         # `proxy=None` leaves httpx reading HTTPS_PROXY/NO_PROXY itself.
         self._proxy = proxy
@@ -165,8 +167,13 @@ class EngineClient:
         return out
 
     def step(self, obs: Observation) -> StepResponse:
+        mail = self.mail_relay.take() if self.mail_relay else []
+        if mail:
+            obs = obs.model_copy(update={"mail": mail})
         data = self._post(f"/v1/runs/{self.run_id}/step", obs.model_dump(),
                           headers=self._run_headers())
+        if mail:
+            self.mail_relay.delivered(len(mail))   # only now: a failed post resends it
         return StepResponse(**data)
 
     def complete(self, reason: str = "agent-finished",

@@ -17,7 +17,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 PROTOCOL_VERSION = "0.1"
-AGENT_VERSION = "0.2.8"
+AGENT_VERSION = "0.2.9"
 ENGINE_VERSION = "0.1.0"
 
 DirectiveKind = Literal[
@@ -250,6 +250,10 @@ class RunCreateRequest(BaseModel):
     # Kept separate from `preset_session` so that a session the agent does not
     # have is never claimed as established.
     pending_session: bool = False
+    # The operator's test mailbox address (`{level}` may stand for a number
+    # in the URL). When set, the agent reads that mailbox itself and sends
+    # the engine only the new mail addressed to it (`Observation.mail`).
+    mailbox_address: Optional[str] = Field(default=None, max_length=200)
     agent_version: str = AGENT_VERSION
     protocol_version: str = PROTOCOL_VERSION
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)
@@ -510,6 +514,15 @@ class BatchedResult(BaseModel):
     probe: Optional[ProbeResponse] = None
 
 
+class MailMessage(BaseModel):
+    id: str = ""
+    received: str = ""          # RFC 3339, when the mailbox got it
+    date: str = ""              # the message's own Date header
+    to: list[str] = Field(default_factory=list)
+    text: str = ""
+    html: str = ""
+
+
 class Observation(BaseModel):
     seq: int = 0
     phase_hint: str = "step"
@@ -535,6 +548,9 @@ class Observation(BaseModel):
     # while this observation is absorbed. An older agent never sets it and is
     # never sent `ahead`.
     pipeline: bool = False
+    # New mail for `RunCreateRequest.mailbox_address`, read by the agent from
+    # the operator's mailbox since the last observation.
+    mail: list[MailMessage] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------

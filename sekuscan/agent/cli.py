@@ -666,6 +666,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
               deny: Optional[list[str]] = None,
               allow_internal_targets: bool = False,
               test_data: Optional[list[str]] = None,
+              mailbox: Optional[str] = None,
+              mailbox_address: Optional[str] = None,
               proxy_server: Optional[str] = None,
               proxy_username: Optional[str] = None,
               proxy_password: Optional[str] = None,
@@ -687,6 +689,10 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         return 2
     if max_capture_bytes is not None and max_capture_bytes < 1:
         print("error: --max-capture-bytes must be at least 1", file=sys.stderr)
+        return 2
+    if bool(mailbox) != bool(mailbox_address) or (mailbox_address and "@" not in mailbox_address):
+        print("error: --mailbox and --mailbox-address go together, and the address needs an @",
+              file=sys.stderr)
         return 2
     run_started = time.monotonic()      # --max-seconds counts from here
     hard_s = _hard_margin_s()
@@ -782,6 +788,14 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     except Exception as exc:
         print(f"error: cannot reach engine at {engine}: {exc}", file=sys.stderr)
         return 2
+    if mailbox:
+        from .mailbox import MailRelay
+        client.mail_relay = MailRelay(mailbox, mailbox_address)
+        if not client.mail_relay.reachable():
+            print(f"error: cannot read the mailbox at {mailbox}: {client.mail_relay.error}",
+                  file=sys.stderr)
+            return 2
+        _say(quiet, f"mailbox ok: mail for {mailbox_address} is relayed to the engine")
 
     credentials = None
     # The password stays in this process. The engine gets a handle it cannot
@@ -837,6 +851,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             allow_internal_targets=allow_internal_targets,
             test_data=[OperatorDatum(**json.loads(item))
                        for item in (test_data or [])],
+            mailbox_address=mailbox_address or None,
             secondary_session=bool(secondary_cookie or secondary_header
                                    or secondary_bearer or secondary.has_form_login
                                    or secondary.has_form_fields_login),
@@ -1974,6 +1989,8 @@ def _argparse_main(argv: Optional[list[str]] = None) -> int:
                         "form fields (repeatable)")
     r.add_argument("--deny", action="append", default=[],
                    help="never request urls containing this substring (repeatable)")
+    r.add_argument("--mailbox", default=None, metavar="URL", help="the operator's test mailbox (a Mailpit URL) for password reset and one-time-code checks; the agent reads it and sends the engine only new mail for --mailbox-address")
+    r.add_argument("--mailbox-address", default=None, metavar="ADDRESS", help="the address the scan's test accounts receive mail at; {level} stands for a number in the URL, as in level{level}_user1@example.com")
     r.add_argument("--test-data", action="append", default=[], dest="test_data",
                    metavar="JSON",
                    help='a value the operator authorises, named exactly: '
@@ -2098,6 +2115,7 @@ def _argparse_main(argv: Optional[list[str]] = None) -> int:
                      require_complete=args.require_complete, deny=args.deny,
                      allow_internal_targets=args.allow_internal_targets,
                      test_data=args.test_data,
+                     mailbox=args.mailbox, mailbox_address=args.mailbox_address,
                      headful=args.headful, allow_destructive=args.allow_destructive,
                      engine_timeout=args.engine_timeout,
                      allow_upload_cleanup=args.allow_upload_cleanup,
@@ -2289,6 +2307,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         deny: list[str] = typer.Option(
             [], "--deny",
             help="never request urls containing this substring (repeatable)"),
+        mailbox: Optional[str] = typer.Option(None, "--mailbox", help="the operator's test mailbox (a Mailpit URL) for password reset and one-time-code checks; the agent reads it and sends the engine only new mail for --mailbox-address"),
+        mailbox_address: Optional[str] = typer.Option(
+            None, "--mailbox-address", help="the address the scan's test accounts receive mail at; {level} stands for a number in the URL, as in level{level}_user1@example.com"),
         test_data: list[str] = typer.Option(
             [], "--test-data",
             help='a value the operator authorises, named exactly: \'{"path":'
@@ -2416,6 +2437,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                          require_complete=require_complete, deny=list(deny),
                          allow_internal_targets=allow_internal_targets,
                          test_data=list(test_data),
+                         mailbox=mailbox, mailbox_address=mailbox_address,
                          proxy_server=proxy_server,
                          proxy_username=proxy_username,
                          proxy_password=proxy_password,

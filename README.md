@@ -31,7 +31,7 @@ Linux and macOS:
 ```
 sudo apt install python3-venv libatomic1    # Ubuntu and Debian only
 python3 -m venv ~/sekuscan-agent
-~/sekuscan-agent/bin/pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.8/sekuscan_agent-0.2.8-py3-none-any.whl
+~/sekuscan-agent/bin/pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.9/sekuscan_agent-0.2.9-py3-none-any.whl
 ~/sekuscan-agent/bin/playwright install --with-deps chromium
 ```
 
@@ -39,7 +39,7 @@ Windows (PowerShell):
 
 ```
 py -m venv sekuscan-agent
-sekuscan-agent\Scripts\pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.8/sekuscan_agent-0.2.8-py3-none-any.whl
+sekuscan-agent\Scripts\pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.9/sekuscan_agent-0.2.9-py3-none-any.whl
 sekuscan-agent\Scripts\playwright install chromium
 ```
 
@@ -53,7 +53,7 @@ run a scan and write the report to `./report`:
 ```
 mkdir -p report
 docker run --rm --user "$(id -u):$(id -g)" -e SEKUSCAN_API_KEY -v "$PWD/report:/report" \
-  ghcr.io/sekuripy/sekuscan-agent:v0.2.8 run --engine https://api.sekuscan.com \
+  ghcr.io/sekuripy/sekuscan-agent:v0.2.9 run --engine https://api.sekuscan.com \
   --target https://app.example.com/ --verify-target-tls --out /report
 ```
 
@@ -78,8 +78,8 @@ Download them next to the wheel and run:
 
 ```
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify sekuscan_agent-0.2.8-py3-none-any.whl -R sekuripy/sekuscan-agent
-pip install -c requirements.lock sekuscan_agent-0.2.8-py3-none-any.whl
+gh attestation verify sekuscan_agent-0.2.9-py3-none-any.whl -R sekuripy/sekuscan-agent
+pip install -c requirements.lock sekuscan_agent-0.2.9-py3-none-any.whl
 ```
 
 `gh` is the [GitHub CLI](https://cli.github.com/).
@@ -131,7 +131,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.8/sekuscan_agent-0.2.8-py3-none-any.whl
+          pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.9/sekuscan_agent-0.2.9-py3-none-any.whl
           playwright install --with-deps chromium
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./start-the-app-under-test.sh &
@@ -153,6 +153,19 @@ or a dedicated user with an AppArmor profile that allows Chromium's sandbox.
 findings in the format OWASP VulnerableApp's `/scanner/benchmark` endpoint
 grades. Only confirmed vulnerabilities are included, each with its CWE. The
 conversion is in [`sekuscan/agent/vulnerableapp.py`](sekuscan/agent/vulnerableapp.py).
+
+### Password reset and one-time codes
+
+To test password reset and one-time-code flows, give the agent the test
+mailbox the application sends its mail to (Mailpit) and the address of the
+test accounts:
+
+```
+--mailbox http://127.0.0.1:8025 --mailbox-address qa-user@example.com
+```
+
+`{level}` in the address stands for a number in the URL, so
+`level{level}_user1@example.com` covers one account per level.
 
 ## Scope
 
@@ -200,6 +213,10 @@ Code: [`sekuscan/agent/redaction.py`](sekuscan/agent/redaction.py),
   puts it in a URL or sends it to another host.
 - `Authorization` and `Cookie` request headers, private keys, cloud keys, JWT
   signatures and URL parameters with credential names are also removed.
+- With `--mailbox`, mail that arrives during the scan for
+  `--mailbox-address` is sent to the engine, because the codes and links in
+  it are the evidence. Mail that was already there and mail for other
+  addresses is not.
 - What the application sends back does leave your network. The engine needs
   response bodies and headers as evidence. They include the session cookies
   the application issues when the agent logs in, and any personal or business
