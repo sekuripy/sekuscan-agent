@@ -13,8 +13,9 @@ Deliberately per HOST, not per run: a scan spanning an app origin and its
 API origin is two servers, and a global cap would throttle both to the rate
 agreed for one.
 
-Off by default (`max_rps=0`): a run that sets no ceiling pays nothing - no
-sleep, no lock contention, no clock read.
+Off by default (`max_rps=0`): a run that sets no ceiling never sleeps here
+until the target refuses it. Each request still costs one lock and one clock
+read, so a 429 can be turned into a ceiling for that host and path (`learn`).
 
 The allocator hands out FUTURE SLOTS rather than sleeping itself: a caller
 asks what time it may go, and does its own waiting. That is what lets one
@@ -25,13 +26,31 @@ either needing to know about the other.
 
 from __future__ import annotations
 
+import collections
 import threading
 import time
 
 _lock = threading.Lock()
 _max_rps: float = 0.0
-#: host -> the monotonic time the next request to it may start.
+#: host (or learned scope) -> the monotonic time the next request may start.
 _next_slot: dict[str, float] = {}
+#: Ceilings LEARNED from the target's own 429s, per host + first path
+#: segment, so a rate-limited `/login` does not slow the rest of the site.
+#: Reacting to each 429 with a pause and a retry is not enough on its own:
+#: the next batch went out at full rate and was refused again (the hostile
+#: corpus's `/rl/`, 6 per second, drew ~55 429s per run against a bound of 40).
+_learned: dict[str, float] = {}
+_learned_at: dict[str, float] = {}
+#: A learned ceiling never drops below this. Without it five refusals halved
+#: the hostile corpus's `/rl/` to 0.22/s and one run took 873 s instead of
+#: ~190. Below this the reactive pause in `execute._rate_limit_pause`, which
+#: honours `Retry-After`, is what keeps a stricter limiter happy.
+#: ponytail: the browser child process keeps its own copy of these ceilings,
+#: so its navigations and the parent's probes are paced separately and can
+#: together exceed what was learned; share them if that ever shows up.
+MIN_LEARNED_RPS = 1.0
+#: scope -> when its recent requests started, to learn a rate from.
+_recent: dict[str, collections.deque] = {}
 
 
 def configure(max_rps: float) -> None:
@@ -40,6 +59,49 @@ def configure(max_rps: float) -> None:
     with _lock:
         _max_rps = max(0.0, float(max_rps or 0.0))
         _next_slot.clear()
+        _learned.clear()
+        _learned_at.clear()
+        _recent.clear()
+
+
+def scope_key(url: str) -> str:
+    """`host:port/first-segment`, the unit a learned ceiling applies to."""
+    host = host_key(url)
+    if not host:
+        return ""
+    from urllib.parse import urlparse
+    try:
+        segment = (urlparse(url).path or "/").lstrip("/").split("/", 1)[0]
+    except ValueError:
+        segment = ""
+    return "%s/%s" % (host, segment)
+
+
+def learn(url: str, window_s: float) -> None:
+    """The target refused a request to `url`: pace that scope from now on.
+
+    It let through fewer than we sent in its window, so the ceiling is half
+    of what was admitted - halved again on every further refusal, and never
+    raised during the run (ponytail: no decay; a limiter that relaxes later
+    keeps us slower than necessary for the rest of the scan).
+    """
+    key = scope_key(url)
+    if not key:
+        return
+    window = min(max(float(window_s or 1.0), 1.0), 10.0)
+    now = time.monotonic()
+    with _lock:
+        prev, since = _learned.get(key), _learned_at.get(key, 0.0)
+        if prev is not None:
+            # A refusal inside the window the ceiling was learned in is the
+            # same burst; one AFTER it means the ceiling is still too high.
+            if now - since > window:
+                _learned[key] = max(MIN_LEARNED_RPS, prev / 2.0)
+                _learned_at[key] = now
+            return
+        sent = sum(1 for t in _recent.get(key, ()) if now - t <= window)
+        _learned[key] = max(MIN_LEARNED_RPS, max(1, sent - 1) / window / 2.0)
+        _learned_at[key] = now
 
 
 def enabled() -> bool:
@@ -63,23 +125,28 @@ def host_key(url: str) -> str:
     return "%s:%s" % (host, port) if port else host
 
 
-def claim(host: str) -> float:
+def claim(host: str, url: str = "") -> float:
     """Reserve this host's next slot; return the seconds to wait for it.
 
     Atomic under the lock, so two threads never reserve the same instant -
     the sync probe path and the async batch worker are genuinely concurrent,
     and a check-then-sleep would let a whole batch through at once, which is
-    exactly the burst a ceiling exists to prevent.
+    exactly the burst a ceiling exists to prevent. `url` adds the ceiling
+    learned for its scope, if the target has ever refused us there.
     """
-    if _max_rps <= 0.0:
-        return 0.0
-    interval = 1.0 / _max_rps
+    key = scope_key(url) if url else ""
     now = time.monotonic()
     with _lock:
-        # Re-read inside the lock: `configure` may have raced us.
-        if _max_rps <= 0.0:
-            return 0.0
-        earliest = _next_slot.get(host, 0.0)
-        start = now if earliest < now else earliest
-        _next_slot[host] = start + interval
+        limits = []
+        if _max_rps > 0.0:
+            limits.append((host, 1.0 / _max_rps))
+        if key in _learned:
+            limits.append(("learned:" + key, 1.0 / _learned[key]))
+        start = now
+        for slot, _interval in limits:
+            start = max(start, _next_slot.get(slot, 0.0))
+        for slot, interval in limits:
+            _next_slot[slot] = start + interval
+        if key:
+            _recent.setdefault(key, collections.deque(maxlen=64)).append(start)
     return max(0.0, start - now)

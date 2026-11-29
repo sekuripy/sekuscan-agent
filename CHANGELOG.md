@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.10
+
+- When a target answers 429 Too Many Requests, the agent now slows down for
+  that host and first path segment, to half the rate the target accepted.
+  Another 429 halves it again, never below 1 request per second. Other paths
+  on the same site keep their speed. Before, the next batch went out at full
+  speed again.
+- The egress line at the end of a scan says "safety incident(s)" instead of
+  "blocked", which is what it counts.
+- Each release page now names its Docker image and how to verify it.
+
 ## 0.2.9
 
 - `--mailbox URL --mailbox-address ADDRESS` let the agent read a test

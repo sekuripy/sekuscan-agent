@@ -277,7 +277,7 @@ class AsyncProbeWorker:
                     kwargs["data"] = wire_data
                 # Same retry policy as the sync path - see `transient`.
                 for attempt in range(len(transient.RETRY_DELAYS_S) + 1):
-                    wait = pacing.claim(_host_of(url))
+                    wait = pacing.claim(_host_of(url), url)
                     if wait:
                         await asyncio.sleep(wait)
                     tried = time.monotonic()

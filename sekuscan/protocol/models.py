@@ -17,7 +17,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 PROTOCOL_VERSION = "0.1"
-AGENT_VERSION = "0.2.9"
+AGENT_VERSION = "0.2.10"
 ENGINE_VERSION = "0.1.0"
 
 DirectiveKind = Literal[

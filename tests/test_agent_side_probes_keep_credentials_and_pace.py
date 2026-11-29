@@ -73,7 +73,8 @@ class TestRawQuery(unittest.TestCase):
     def test_the_rate_limit_is_claimed(self):
         with patch.object(execute.pacing, "claim", return_value=0) as claim:
             self._send(True)
-        claim.assert_called_once_with("127.0.0.1:%d" % self.server.server_address[1])
+        claim.assert_called_once()
+        self.assertEqual(claim.call_args.args[0], "127.0.0.1:%d" % self.server.server_address[1])
 
 
 class TestAHostHeaderNamingAnotherHost(TestRawQuery):
@@ -112,7 +113,8 @@ class TestWebsocket(unittest.TestCase):
                               Directive(id="d", kind="probe_ws", url="wss://target.test/s",
                                         auth_profile="secondary", body="{}"),
                               CaptureRules(), ScopeGuard(ScopeRules(origins=["wss://target.test"])))
-        claim.assert_called_once_with("target.test:443")
+        claim.assert_called_once()
+        self.assertEqual(claim.call_args.args[0], "target.test:443")
         return create.call_args.kwargs
 
     def test_the_second_identity_only_where_credentials_are_allowed(self):

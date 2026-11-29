@@ -1547,7 +1547,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         # is capped at 200 entries and the counter is not, so on a runaway
         # these two genuinely differ and the uncapped one is the true figure.
         print(f"egress    : {len(egress)} out-of-scope request(s) "
-              f"({_incidents()} blocked) - see agent-trace.json")
+              f"({_incidents()} safety incident(s)) - see agent-trace.json")
     print(f"explored  : {explored.get('states', 0)} states, "
           f"{explored.get('surfaces', 0)} surfaces "
           f"({explored.get('surfaces_exercised', 0)} exercised), "

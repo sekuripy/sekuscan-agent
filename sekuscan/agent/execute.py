@@ -565,7 +565,7 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
     # are not paced. Pacing them would mean sleeping inside the route handler,
     # which throttles the browser itself and delays `networkidle`; a settle that
     # times out silently reduces coverage.
-    wait = pacing.claim(_host_of(url))
+    wait = pacing.claim(_host_of(url), url)
     if wait:
         time.sleep(wait)
     if directive.bypass_csp:
@@ -1609,7 +1609,7 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
     if cookie_values and "cookie" not in {key.lower() for key in headers}:
         headers["Cookie"] = "; ".join(cookie_values)
 
-    wait = pacing.claim(_host_of(directive.url))
+    wait = pacing.claim(_host_of(directive.url), directive.url)
     if wait:
         time.sleep(wait)
     connection = None
@@ -1845,7 +1845,7 @@ def _retry_after_seconds(headers: dict[str, str],
 
 
 def _rate_limit_pause(host: str, status: Optional[int],
-                      headers: dict[str, str]) -> float:
+                      headers: dict[str, str], url: str = "") -> float:
     """How long to wait before the next request to this host.
 
     A 503 alone is not rate limiting - it is also an ordinary outage - so it
@@ -1859,6 +1859,8 @@ def _rate_limit_pause(host: str, status: Optional[int],
         return 0.0
     streak = _rate_limit_streak.get(host, 0) + 1
     _rate_limit_streak[host] = streak
+    if url:
+        pacing.learn(url, asked or 1.0)
     if asked is not None:
         return min(asked, _RATE_LIMIT_MAX_SLEEP_S)
     # No guidance given: back off geometrically from a small base.
@@ -1988,7 +1990,7 @@ def _probe_http(session: BrowserSession, directive: Directive,
             # (possibly) another host, and a limiter that only counts the
             # first request of each directive does not honour the number.
             for attempt in range(len(transient.RETRY_DELAYS_S) + 1):
-                wait = pacing.claim(_host_of(url))
+                wait = pacing.claim(_host_of(url), url)
                 if wait:
                     time.sleep(wait)
                 tried = time.monotonic()
@@ -2068,7 +2070,8 @@ def _probe_http(session: BrowserSession, directive: Directive,
     # not the application's response time.
     # Kept to microsecond precision on purpose - see `ProbeResponse.elapsed_ms`.
     elapsed_ms = round((time.monotonic() - started) * 1000, 3)
-    pause = _rate_limit_pause(_host_of(response.url), response.status, headers)
+    pause = _rate_limit_pause(_host_of(response.url), response.status, headers,
+                              url=response.url)
     if pause > 0:
         time.sleep(pause)
     if response.status == 429 and not retried:
@@ -2211,7 +2214,7 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
     elapsed_ms = raw.get("elapsed_ms") or 0
     status = raw.get("status")
     url = raw.get("url") or spec["url"]
-    pause = _rate_limit_pause(_host_of(url), status, headers)
+    pause = _rate_limit_pause(_host_of(url), status, headers, url=url)
     if pause > 0:
         time.sleep(pause)
     final_kwargs = {"method": raw.get("final_method") or spec["method"],
@@ -2461,9 +2464,9 @@ def _probe_page_context(session: BrowserSession, directive: Directive,
         # Same backoff as the request-context path: a rate limiter does not
         # care which of our two transports asked. Measured before the sleep.
         page_elapsed_ms = int((time.monotonic() - started) * 1000)
-        page_pause = _rate_limit_pause(
-            _host_of(str(raw.get("url") or directive.url or "")),
-            status, headers)
+        page_url = str(raw.get("url") or directive.url or "")
+        page_pause = _rate_limit_pause(_host_of(page_url), status, headers,
+                                       url=page_url)
         if page_pause > 0:
             time.sleep(page_pause)
         probe = ProbeResponse(
@@ -2651,7 +2654,7 @@ def _probe_ws(session: BrowserSession, directive: Directive,
     reply_timeout_s = min(connect_timeout_s, 4.0)
     sslopt = {"cert_reqs": ssl.CERT_NONE} if session.ignore_https_errors else None
     raw_request = _ws_raw_request(url, headers, origin, directive.body)
-    wait = pacing.claim(_host_of(url))
+    wait = pacing.claim(_host_of(url), url)
     if wait:
         time.sleep(wait)
 

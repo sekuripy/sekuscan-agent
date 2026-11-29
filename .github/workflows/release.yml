@@ -147,6 +147,16 @@ jobs:
         run: |
           awk -v v="${GITHUB_REF_NAME#v}" '$0 == "## " v {f=1; next} /^## /{f=0} f' CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no section for ${GITHUB_REF_NAME#v}"; exit 1; }
+          cat >> notes.md <<EOF
+
+          ### Docker image
+
+              docker pull ghcr.io/sekuripy/sekuscan-agent:${GITHUB_REF_NAME}
+
+          For linux/amd64 and linux/arm64, with an SBOM and build provenance attached. To verify:
+
+              gh attestation verify oci://ghcr.io/sekuripy/sekuscan-agent:${GITHUB_REF_NAME} --repo sekuripy/sekuscan-agent
+          EOF
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

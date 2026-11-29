@@ -10,14 +10,24 @@ from __future__ import annotations
 from tests import pytest_style
 import contextlib
 import threading
+import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-pytest.importorskip("playwright.sync_api")
+from sekuscan.protocol.models import CaptureRules
 
-from sekuscan.agent.browser import BrowserSession  # noqa: E402
-from sekuscan.protocol.models import CaptureRules  # noqa: E402
+# Not `pytest.importorskip`: it raises at import, and the unittest loader in
+# test_every_test_file_is_discovered counts that as a module that failed to
+# import (it broke CI, which runs without playwright).
+from sekuscan.agent.browser import BrowserSession
+
+try:
+    import playwright.sync_api  # noqa: F401
+    HAVE_PLAYWRIGHT = True
+except ImportError:
+    HAVE_PLAYWRIGHT = False
+pytestmark = pytest.mark.skipif(not HAVE_PLAYWRIGHT, reason="playwright not installed")
 
 
 def _serve(cls):
@@ -137,4 +147,5 @@ def test_control_without_strict_egress_the_chain_leaks_too():
         assert any(h.startswith("/chain/c2/fetch") for h in hits)
 
 
-TestStrictEgressRedirects = pytest_style.collect(globals(), "TestStrictEgressRedirects", __doc__)
+TestStrictEgressRedirects = unittest.skipUnless(HAVE_PLAYWRIGHT, "playwright not installed")(
+    pytest_style.collect(globals(), "TestStrictEgressRedirects", __doc__))
