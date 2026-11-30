@@ -8,8 +8,11 @@ that matter here are the failure modes: a vault that is down must STOP the
 run, never quietly hand back "no credential".
 """
 
+import json
 import os
+import pathlib
 import shlex
+import tempfile
 import subprocess
 import sys
 
@@ -119,6 +122,35 @@ def test_the_second_identity_resolves_too():
     to authenticate inverts the comparison rather than failing it."""
     got = ci.resolve_secondary_auth(None, _cmd("print('second-pw')"), None)
     assert got.password == "second-pw"
+
+
+def test_the_auth_file_carries_the_second_identity_and_flags_still_win():
+    """`--auth-file` holds both users, so a two-user scan needs no
+    `--secondary-*` flags; a template may be a JSON object, not a string."""
+    tmp = tempfile.TemporaryDirectory()
+    path = pathlib.Path(tmp.name) / "auth.json"
+    path.write_text(json.dumps({
+        "username": "alice", "password": "a-pw",
+        "secondary": {"username": "bob", "password": _cmd("print('b-pw')"),
+                      "login_url": "http://t.test/login",
+                      "login_fields": {"u": "{username}", "p": "{password}"},
+                      "additional_login_urls": ["http://t.test/l2"],
+                      "cookies": ["sid=b"]}}))
+    second = ci.resolve_secondary_auth(None, None, None, auth_file=str(path))
+    assert (second.username, second.password) == ("bob", "b-pw")
+    assert json.loads(second.login_fields) == {"u": "{username}", "p": "{password}"}
+    assert second.additional_login_urls == ["http://t.test/l2"]
+    assert second.cookies == ["sid=b"] and second.has_form_fields_login
+    assert ci.resolve_auth(None, None, None, str(path)).username == "alice"
+    assert ci.resolve_secondary_auth(
+        "carol", None, None, auth_file=str(path)).username == "carol"
+    path.write_text(json.dumps({"secondary": ["bob"]}))
+    try:
+        ci.resolve_secondary_auth(None, None, None, auth_file=str(path))
+        raise AssertionError("a non-object secondary was accepted")
+    except ci.SecretResolutionError:
+        pass
+    tmp.cleanup()
 
 
 def test_a_bearer_header_value_resolves_but_the_name_does_not():

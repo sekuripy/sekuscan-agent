@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.11
+
+- `sekuscan-agent run -h` lists the common options and `-hh` lists all of
+  them.
+- `--engine` defaults to `https://api.sekuscan.com`.
+- The second user for access-control checks goes in the `--auth-file`, as a
+  `"secondary"` object with the same keys as the first user. The eight
+  `--secondary-*` options are gone.
+- `--allow-upload-cleanup` and `--allow-safe-get-replay` are gone. Giving
+  `--upload-cleanup-url` or `--safe-get-url` is the permission.
+- In the auth file, `login_body` and `login_fields` may be JSON objects
+  instead of strings holding JSON.
+- The agent no longer depends on typer, which removes seven packages.
+
 ## 0.2.10
 
 - When a target answers 429 Too Many Requests, the agent now slows down for

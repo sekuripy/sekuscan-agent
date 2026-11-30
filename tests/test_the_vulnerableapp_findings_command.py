@@ -52,7 +52,7 @@ def test_the_command_prints_the_benchmark_body():
         json.dump(REPORT, fh)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        assert cli._argparse_main(["vulnerableapp-findings", path]) == 0
+        assert cli.main(["vulnerableapp-findings", path]) == 0
     body = json.loads(out.getvalue())
     assert body["tool"] == "sekuscan" and body["scanType"] == "DAST"
     assert body["findings"] == vulnerableapp.findings_from(REPORT)

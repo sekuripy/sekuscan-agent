@@ -32,11 +32,6 @@ from typing import Any, Optional
 
 from pydantic import ValidationError
 
-try:
-    import typer
-except ImportError:  # pragma: no cover
-    typer = None
-
 from ..protocol.models import (
     AGENT_VERSION,
     PIPE_HOLD,
@@ -772,7 +767,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                           secondary_password,
                                           secondary_login_url,
                                           secondary_login_fields,
-                                          secondary_additional_login_urls)
+                                          secondary_additional_login_urls,
+                                          secondary_cookie, secondary_header,
+                                          secondary_bearer, auth_file)
     _say(quiet, f"session: {auth.describe()}")
 
     client = EngineClient(engine, api_key, **_engine_timeout_kw(engine_timeout),
@@ -852,8 +849,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             test_data=[OperatorDatum(**json.loads(item))
                        for item in (test_data or [])],
             mailbox_address=mailbox_address or None,
-            secondary_session=bool(secondary_cookie or secondary_header
-                                   or secondary_bearer or secondary.has_form_login
+            secondary_session=bool(secondary.cookies or secondary.headers
+                                   or secondary.bearer or secondary.has_form_login
                                    or secondary.has_form_fields_login),
             # A cookie, bearer or header the operator supplied is the session
             # - there is nothing to confirm. A JSON login still has to
@@ -868,8 +865,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             agent_version=AGENT_VERSION,
             capabilities=AgentCapabilities(
                 headless=not headful, browser=browser,
-                secondary_session=bool(secondary_cookie or secondary_header
-                                       or secondary_bearer or secondary.has_form_login
+                secondary_session=bool(secondary.cookies or secondary.headers
+                                       or secondary.bearer or secondary.has_form_login
                                        or secondary.has_form_fields_login)),
         ))
     except (EngineError, ValidationError) as exc:
@@ -927,14 +924,14 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     extra_headers = ci.parse_pairs(auth.headers, separator=":")
     if auth.bearer:
         extra_headers["Authorization"] = f"Bearer {auth.bearer}"
-    secondary_headers = ci.parse_pairs(secondary_header or [], separator=":")
-    if secondary_bearer:
-        secondary_headers["Authorization"] = f"Bearer {secondary_bearer}"
-    secondary_cookies = ci.parse_pairs(secondary_cookie or [])
+    secondary_headers = ci.parse_pairs(secondary.headers, separator=":")
+    if secondary.bearer:
+        secondary_headers["Authorization"] = f"Bearer {secondary.bearer}"
+    secondary_cookies = ci.parse_pairs(secondary.cookies)
     # Every credential value the operator supplied is scrubbed from all that
     # is sent to the engine (`redaction.scrub_secrets` in `api.py`).
     redaction.register_secret_values([
-        auth.password, auth.mfa_code, auth.bearer, secondary.password, secondary_bearer,
+        auth.password, auth.mfa_code, auth.bearer, secondary.password, secondary.bearer,
         proxy_password, target_auth_password,
         *extra_headers.values(), *ci.parse_pairs(auth.cookies).values(),
         *secondary_headers.values(), *secondary_cookies.values(),
@@ -1617,7 +1614,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
 
 
 # --------------------------------------------------------------------------
-# cli plumbing (typer when available, argparse otherwise)
+# cli plumbing
 # --------------------------------------------------------------------------
 
 
@@ -1864,645 +1861,247 @@ VERSION_LINE = "sekuscan-agent %s (protocol %s)" % (AGENT_VERSION,
                                                      PROTOCOL_VERSION)
 
 
-def _argparse_main(argv: Optional[list[str]] = None) -> int:
+#: The hosted engine; `--engine` overrides it for a self-hosted one.
+HOSTED_ENGINE = "https://api.sekuscan.com"
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    """One argparse parser. `-h` lists the options most scans need, `-hh`
+    lists all of them (sqlmap's convention)."""
     import argparse
 
-    parser = argparse.ArgumentParser(prog="sekuscan-agent",
-                                     description="SekuScan thin agent")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    full = "-hh" in argv
+    argv = ["-h" if arg == "-hh" else arg for arg in argv]
+    S = argparse.SUPPRESS
+
+    def adv(text: str) -> str:  # listed by -hh only
+        return text if full else S
+
+    parser = argparse.ArgumentParser(
+        prog="sekuscan-agent", description="SekuScan agent: drives a real "
+        "browser inside your network on behalf of the SekuScan engine")
     parser.add_argument("--version", action="version", version=VERSION_LINE)
     sub = parser.add_subparsers(dest="command", required=True)
-    r = sub.add_parser("run", help="explore a target under engine control")
-    # `--engine` is the name used throughout (the agent talks to the engine);
-    # argparse stores it under `args.engine`.
-    r.add_argument("--engine", dest="engine", required=True,
-                   help="base URL of the SekuScan engine")
-    r.add_argument("--api-key", default=None,
-                   help="engine API key; falls back to SEKUSCAN_API_KEY "
-                        "(preferred - argv is visible to anyone on the "
-                        "same host via `ps`)")
-    r.add_argument("--target", required=True)
-    r.add_argument("--scope", action="append", default=[])
-    r.add_argument("--ports", type=lambda v: [int(p) for p in v.split(",") if p],
-                   default=[], help="also scan these ports on every in-scope host "
-                                    "(comma-separated; explicit authorization)")
-    r.add_argument("--profile", default="default", help=argparse.SUPPRESS)
-    r.add_argument("--risk", type=int, choices=(1, 2, 3), default=1,
-                   help=RISK_HELP)
-    r.add_argument("--max-depth", type=int, default=None,
-                   help="optional relative URL path-depth limit; omitted means unlimited")
-    r.add_argument("--out", default="./runs/latest")
-    r.add_argument("--headful", action="store_true")
-    r.add_argument("--allow-destructive", action="store_true")
-    r.add_argument("--allow-upload-cleanup", action="store_true",
-                   help="allow the explicitly supplied in-scope DELETE cleanup URL")
-    r.add_argument("--upload-cleanup-url", default=None,
-                   help="exact in-scope DELETE URL that removes the agent's test upload")
-    r.add_argument("--allow-safe-get-replay", action="store_true",
-                   help="allow replay of exact observed URLs supplied with --safe-get-url")
-    r.add_argument("--allow-authz-non-get", action="store_true",
-                   help="allow exact observed non-GET authorization comparisons")
-    r.add_argument("--safe-get-url", action="append", default=[], dest="safe_get_urls",
-                   help="exact observed in-scope GET URL allowed once for replay (repeatable)")
-    r.add_argument("--timeout-ms", type=int, default=15000)
-    r.add_argument("--engine-timeout", type=float, default=None,
-                   help="engine HTTP timeout in seconds; omitted means a bounded default (10s connect, %ds read)" % int(READ_CEILING_S))
-    r.add_argument("--max-actions", type=int, default=None, dest="max_steps")
-    r.add_argument("--max-seconds", type=int, default=None, dest="max_seconds",
-                   help=MAX_SECONDS_HELP)
-    r.add_argument("--browser-sandbox", choices=("auto", "on", "off"),
-                   default="auto", help=BROWSER_SANDBOX_HELP)
-    r.add_argument("--verify-target-tls", action="store_true",
-                   help=VERIFY_TLS_HELP)
-    r.add_argument("--strict-egress", action="store_true", help=STRICT_EGRESS_HELP)
-    r.add_argument("--max-capture-bytes", type=int, default=None,
-                   help=MAX_CAPTURE_HELP)
-    r.add_argument("--ca-cert", default=None,
-                   help="PEM bundle for a private CA; makes the probe/API "
-                        "transport VERIFY against it instead of trusting "
-                        "only public roots. Chromium runs its own verifier "
-                        "and is unaffected")
-    r.add_argument("--max-rps", type=float, default=0.0,
-                   help="per-host ceiling on the scan's own request rate; "
-                        "0 (default) is unlimited")
-    r.add_argument("--max-safety-incidents", type=int,
-                   default=DEFAULT_MAX_SAFETY_INCIDENTS,
-                   help="abort the run after this many REFUSED out-of-scope "
-                        "events (off-scope navigation, --deny match, "
-                        "off-scope redirect); 0 disables the breaker "
-                        "(default: %d)" % DEFAULT_MAX_SAFETY_INCIDENTS)
-    r.add_argument("--max-discovered-actions", type=int, default=None,
-                   dest="capture_max_actions",
-                   help="optional per-page observer bound; omitted means unlimited")
-    r.add_argument("--browser", default="chromium",
-                   choices=["chromium", "firefox", "webkit"])
-    r.add_argument("--username", default=None, help="log in with this user")
-    r.add_argument("--password", default=None, help="password for --username")
-    r.add_argument("--login-url", default=None,
-                   help="login page (found automatically when omitted)")
-    r.add_argument("--login-body", default=None,
-                   help="JSON document to POST to --login-url instead of "
-                        "filling a form, with {username} and {password} "
-                        "substituted (single-page applications log in this "
-                        "way and often render no form at all)")
-    r.add_argument("--login-fields", default=None,
-                   help="JSON object of URL-encoded form fields to POST to "
-                        "--login-url, with {username} and {password} "
-                        "substituted")
-    r.add_argument("--additional-login-url", action="append", default=[],
-                   dest="additional_login_urls",
-                   help="additional API login endpoint using the same explicit "
-                        "credentials and form fields (repeatable)")
-    r.add_argument("--additional-login", default=None,
-                   dest="additional_logins",
-                   help="JSON array of additional primary login profiles; each "
-                        "has url, username, password, and body or fields")
-    r.add_argument("--mfa-code", default=None,
-                   help="static second-factor code to submit if challenged "
-                        "after login (a backup code, or one copied from an "
-                        "authenticator app for this run)")
-    r.add_argument("--auth-file", default=None,
-                   help="JSON file with username/password/cookies/headers")
-    r.add_argument("--cookie", action="append", default=[],
-                   help="name=value session cookie (repeatable)")
-    r.add_argument("--header", action="append", default=[],
-                   help="'Name: value' sent with every request (repeatable)")
-    r.add_argument("--bearer", default=None, help="bearer token")
-    r.add_argument("--secondary-cookie", action="append", default=[],
-                   help="secondary identity session cookie (repeatable)")
-    r.add_argument("--secondary-header", action="append", default=[],
-                   help="secondary identity header (repeatable)")
-    r.add_argument("--secondary-bearer", default=None,
-                   help="secondary identity bearer token")
-    r.add_argument("--secondary-username", default=None,
-                   help="log in as the optional secondary identity")
-    r.add_argument("--secondary-password", default=None,
-                   help="password for --secondary-username")
-    r.add_argument("--secondary-login-url", default=None,
-                   help="login page for the optional secondary identity")
-    r.add_argument("--secondary-login-fields", default=None,
-                   help="JSON object of URL-encoded form fields for the "
-                        "optional secondary identity")
-    r.add_argument("--secondary-additional-login-url", action="append",
-                   default=[],
-                   dest="secondary_additional_login_urls",
-                   help="additional secondary login endpoint using the same "
-                        "form fields (repeatable)")
-    r.add_argument("--deny", action="append", default=[],
-                   help="never request urls containing this substring (repeatable)")
-    r.add_argument("--mailbox", default=None, metavar="URL", help="the operator's test mailbox (a Mailpit URL) for password reset and one-time-code checks; the agent reads it and sends the engine only new mail for --mailbox-address")
-    r.add_argument("--mailbox-address", default=None, metavar="ADDRESS", help="the address the scan's test accounts receive mail at; {level} stands for a number in the URL, as in level{level}_user1@example.com")
-    r.add_argument("--test-data", action="append", default=[], dest="test_data",
-                   metavar="JSON",
-                   help='a value the operator authorises, named exactly: '
-                        '\'{"path":"/cart/coupon","field":"code","value":"SAVE10",'
-                        '"replays":2}\' (repeatable; shown in the report)')
-    r.add_argument("--allow-internal-targets", action="store_true",
-                   help="acknowledge and permit a target/scope naming a "
-                        "loopback, link-local, private, or reserved address "
-                        "(e.g. an internal staging app) - refused by "
-                        "default")
-    r.add_argument("--proxy-server", default=None,
-                   help="enterprise proxy the browser sends all traffic "
-                        "through, e.g. http://proxy.corp.example:8080")
-    r.add_argument("--proxy-username", default=None,
-                   help="basic-auth username for --proxy-server")
-    r.add_argument("--proxy-password", default=None,
-                   help="basic-auth password for --proxy-server")
-    r.add_argument("--proxy-bypass", default=None,
-                   help="comma-separated hosts the proxy should NOT be used "
-                        "for, e.g. localhost,*.internal.example")
-    r.add_argument("--proxy-auth-scheme", default="basic",
-                   choices=["basic", "digest", "ntlm", "negotiate"],
-                   help="how to authenticate to --proxy-server ITSELF (not "
-                        "the target) when it challenges the CONNECT with a "
-                        "407; Chromium only ever attempts Basic on its own, "
-                        "so digest/ntlm/negotiate route through the local "
-                        "relay")
-    r.add_argument("--client-cert", default=None,
-                   help="PEM client certificate for mutual TLS, with "
-                        "--client-key and --client-cert-origin")
-    r.add_argument("--client-key", default=None,
-                   help="PEM private key for --client-cert")
-    r.add_argument("--client-cert-origin", default=None,
-                   help="origin (scheme://host[:port]) the client "
-                        "certificate is presented to; required alongside "
-                        "--client-cert/--client-key")
-    r.add_argument("--target-auth", default=None, choices=["ntlm"],
-                   help="authenticate TO THE TARGET (not a proxy) before "
-                        "scanning; requires --target-auth-username and "
-                        "--target-auth-password. NTLM is supported: "
-                        "the local relay TLS-intercepts the target "
-                        "connection and completes the NTLMv2 handshake on "
-                        "the agent's behalf")
-    r.add_argument("--target-auth-username", default=None,
-                   help="'DOMAIN\\\\user' for --target-auth (case sent "
-                        "verbatim)")
-    r.add_argument("--target-auth-password", default=None,
-                   help="password for --target-auth-username")
-    r.add_argument("--webhook-url", default=None,
-                   help="POST a JSON completion summary here when the run "
-                        "finishes (run id, target, finding/candidate "
-                        "counts, severity breakdown, coverage status) - a "
-                        "Slack incoming webhook, a Jira automation rule, "
-                        "or any HTTP-based SIEM/ticketing intake can all "
-                        "consume this without a dedicated integration")
-    r.add_argument("--pdf", action="store_true",
-                   help="also render report.pdf, using the report's own "
-                        "print stylesheet through a headless browser - the "
-                        "same thing printing report.html from a browser "
-                        "already produces, done for the operator")
-    r.add_argument("--fail-on", default="none",
-                   choices=["none", "info", "low", "medium", "high", "critical"],
-                   help="exit non-zero when a finding at or above this severity is new")
-    r.add_argument("--require-complete", action="store_true",
-                   help="exit 4 if the run did not achieve complete coverage")
-    r.add_argument("--fail-on-candidates", action="store_true",
-                   help="count candidates too, not just confirmed findings")
-    r.add_argument("--baseline", default=None,
-                   help="previous report.json; only new findings fail the build")
-    r.add_argument("--quiet", action="store_true")
 
-    s = sub.add_parser("stop", help="ask a running scan to stop gracefully, by id")
-    s.add_argument("--engine", dest="engine", required=True,
-                   help="base URL of the SekuScan engine")
-    s.add_argument("--api-key", default=None,
-                   help="engine API key; falls back to SEKUSCAN_API_KEY")
+    r = sub.add_parser(
+        "run", help="scan a target",
+        epilog=None if full else "Use -hh to show all options.")
+    # argparse lists its own -h in "options"; the groups below follow it
+    g = r.add_argument_group("target")
+    g.add_argument("--target", required=True, metavar="URL", help=("start URL"))
+    g.add_argument("--scope", action="append", default=[], metavar="ORIGIN",
+                   help=("another origin the scan may visit (repeatable)"))
+    g.add_argument("--deny", action="append", default=[], metavar="TEXT",
+                   help=("never request URLs containing this substring "
+                              "(repeatable)"))
+    g.add_argument("--allow-internal-targets", action="store_true",
+                   help=("permit a loopback, private or reserved address "
+                              "(e.g. an internal staging app), refused by default"))
+    g.add_argument("--ports", type=lambda v: [int(p) for p in v.split(",") if p],
+                   default=[], help=adv("also scan these ports on every in-scope "
+                                        "host (comma-separated)"))
+    g.add_argument("--max-depth", type=int, default=None,
+                   help=adv("URL path-depth limit (default: unlimited)"))
+
+    g = r.add_argument_group("engine")
+    g.add_argument("--engine", default=HOSTED_ENGINE, metavar="URL",
+                   help=("engine URL (default: %s)" % HOSTED_ENGINE))
+    g.add_argument("--api-key", default=None, metavar="KEY",
+                   help=("licence key; prefer the %s environment "
+                              "variable, argv is visible in `ps`" % ci.ENV_API_KEY))
+    g.add_argument("--engine-timeout", type=float, default=None,
+                   help=adv("engine HTTP timeout in seconds (default: 10s "
+                            "connect, %ds read)" % int(READ_CEILING_S)))
+
+    g = r.add_argument_group("what the scan may do")
+    g.add_argument("--risk", type=int, choices=(1, 2, 3), default=1,
+                   help=(RISK_HELP))
+    g.add_argument("--allow-destructive", action="store_true",
+                   help=adv("allow destructive tests below --risk 3"))
+    g.add_argument("--allow-authz-non-get", action="store_true",
+                   help=adv("allow non-GET access-control comparisons below "
+                            "--risk 2, without the other risk 2 writes"))
+    g.add_argument("--upload-cleanup-url", default=None,
+                   help=adv("exact in-scope URL that DELETEs the scan's test "
+                            "upload; giving it authorizes that request"))
+    g.add_argument("--safe-get-url", action="append", default=[],
+                   dest="safe_get_urls",
+                   help=adv("in-scope GET URL that may be fetched again to "
+                            "check a side effect (repeatable)"))
+    g.add_argument("--test-data", action="append", default=[], metavar="JSON",
+                   help=adv('a value you authorise, named exactly: \'{"path":'
+                            '"/cart/coupon","field":"code","value":"SAVE10",'
+                            '"replays":2}\' (repeatable, shown in the report)'))
+    g.add_argument("--profile", default="default",
+                   help=adv("engine profile, e.g. passive"))
+
+    g = r.add_argument_group("login")
+    g.add_argument("--auth-file", default=None, metavar="FILE",
+                   help=("JSON file with any of the login options below "
+                              "(without dashes, e.g. login_url), plus "
+                              "\"secondary\": a second user for access-control "
+                              "checks, with the same keys"))
+    g.add_argument("--username", default=None, metavar="USER", help=("log in as this user"))
+    g.add_argument("--password", default=None, metavar="PASS", help=("password for --username"))
+    g.add_argument("--login-url", default=None, metavar="URL",
+                   help=("login page (found automatically when omitted)"))
+    g.add_argument("--cookie", action="append", default=[], metavar="NAME=VALUE",
+                   help=("name=value session cookie (repeatable)"))
+    g.add_argument("--header", action="append", default=[], metavar="'NAME: VALUE'",
+                   help=("'Name: value' sent with every request (repeatable)"))
+    g.add_argument("--bearer", default=None, metavar="TOKEN", help=("bearer token"))
+    g.add_argument("--login-body", default=None,
+                   help=adv("JSON to POST to --login-url instead of filling a "
+                            "form, {username} and {password} substituted"))
+    g.add_argument("--login-fields", default=None,
+                   help=adv("JSON object of form fields to POST to --login-url, "
+                            "{username} and {password} substituted"))
+    g.add_argument("--additional-login-url", action="append", default=[],
+                   dest="additional_login_urls",
+                   help=adv("another login endpoint taking the same credentials "
+                            "and fields (repeatable)"))
+    g.add_argument("--additional-login", default=None, dest="additional_logins",
+                   help=adv("JSON array of other logins, each with url, "
+                            "username, password, and body or fields"))
+    g.add_argument("--mfa-code", default=None,
+                   help=adv("static second-factor code, submitted if login "
+                            "asks for one"))
+
+    g = r.add_argument_group("mail")
+    g.add_argument("--mailbox", default=None, metavar="URL",
+                   help=adv("your test mailbox (a Mailpit URL), for password "
+                            "reset and one-time-code checks; only new mail for "
+                            "--mailbox-address reaches the engine"))
+    g.add_argument("--mailbox-address", default=None, metavar="ADDRESS",
+                   help=adv("address the test accounts receive mail at; "
+                            "{level} stands for a number in the URL"))
+
+    g = r.add_argument_group("network")
+    g.add_argument("--proxy-server", default=None, metavar="URL",
+                   help=("corporate proxy, e.g. http://proxy.corp.example:8080"))
+    g.add_argument("--proxy-username", default=None, help=adv("proxy username"))
+    g.add_argument("--proxy-password", default=None, help=adv("proxy password"))
+    g.add_argument("--proxy-bypass", default=None,
+                   help=adv("comma-separated hosts reached without the proxy, "
+                            "e.g. localhost,*.internal.example"))
+    g.add_argument("--proxy-auth-scheme", default="basic",
+                   choices=["basic", "digest", "ntlm", "negotiate"],
+                   help=adv("how to authenticate to the proxy itself"))
+    g.add_argument("--ca-cert", default=None,
+                   help=adv("PEM bundle of a private CA for the agent's own "
+                            "requests (Chromium uses the system store)"))
+    g.add_argument("--verify-target-tls", action="store_true",
+                   help=adv(VERIFY_TLS_HELP))
+    g.add_argument("--client-cert", default=None,
+                   help=adv("PEM client certificate for mutual TLS"))
+    g.add_argument("--client-key", default=None,
+                   help=adv("PEM private key for --client-cert"))
+    g.add_argument("--client-cert-origin", default=None,
+                   help=adv("origin the client certificate is presented to"))
+    g.add_argument("--target-auth", default=None, choices=["ntlm"],
+                   help=adv("authenticate to the target itself (Windows "
+                            "integrated auth)"))
+    g.add_argument("--target-auth-username", default=None,
+                   help=adv("'DOMAIN\\user' for --target-auth"))
+    g.add_argument("--target-auth-password", default=None,
+                   help=adv("password for --target-auth-username"))
+    g.add_argument("--user-agent", default=None,
+                   help=adv("User-Agent sent to the target (default names "
+                            "SekuScan and its version)"))
+
+    g = r.add_argument_group("limits")
+    g.add_argument("--max-seconds", type=int, default=None, metavar="N",
+                   help=(MAX_SECONDS_HELP))
+    g.add_argument("--max-rps", type=float, default=0.0, metavar="N",
+                   help=("requests per second per host (default: unlimited)"))
+    g.add_argument("--max-actions", type=int, default=None, dest="max_steps",
+                   help=adv("stop after this many actions (default: when "
+                            "nothing is left to test)"))
+    g.add_argument("--max-safety-incidents", type=int,
+                   default=DEFAULT_MAX_SAFETY_INCIDENTS,
+                   help=adv("abort after this many refused out-of-scope "
+                            "requests, 0 never aborts (default: %d)"
+                            % DEFAULT_MAX_SAFETY_INCIDENTS))
+    g.add_argument("--timeout-ms", type=int, default=15000,
+                   help=adv("per-action browser timeout (default: 15000)"))
+    g.add_argument("--max-discovered-actions", type=int, default=None,
+                   dest="capture_max_actions",
+                   help=adv("per-page limit on recorded controls "
+                            "(default: unlimited)"))
+    g.add_argument("--max-capture-bytes", type=int, default=None,
+                   help=adv(MAX_CAPTURE_HELP))
+
+    g = r.add_argument_group("browser")
+    g.add_argument("--browser", default="chromium",
+                   choices=["chromium", "firefox", "webkit"], help=adv("browser"))
+    g.add_argument("--browser-sandbox", choices=("auto", "on", "off"),
+                   default="auto", help=adv(BROWSER_SANDBOX_HELP))
+    g.add_argument("--strict-egress", action="store_true",
+                   help=adv(STRICT_EGRESS_HELP))
+    g.add_argument("--headful", action="store_true", help=adv("show the browser"))
+
+    g = r.add_argument_group("output and CI")
+    g.add_argument("--out", default="./runs/latest", metavar="DIR",
+                   help=("report directory (default: ./runs/latest)"))
+    g.add_argument("--fail-on", default="none",
+                   choices=["none", "info", "low", "medium", "high", "critical"],
+                   help=("exit non-zero on a new finding at or above this "
+                              "severity"))
+    g.add_argument("--baseline", default=None, metavar="FILE",
+                   help=("previous report.json; only new findings fail the "
+                              "build"))
+    g.add_argument("--fail-on-candidates", action="store_true",
+                   help=adv("count unconfirmed candidates for --fail-on too"))
+    g.add_argument("--require-complete", action="store_true",
+                   help=adv("exit 4 if coverage was not complete"))
+    g.add_argument("--pdf", action="store_true", help=adv("also write report.pdf"))
+    g.add_argument("--webhook-url", default=None,
+                   help=adv("POST a JSON summary here when the run finishes "
+                            "(Slack, Teams, Jira automation, a SIEM)"))
+    g.add_argument("--webhook-format", default="generic",
+                   choices=["generic", "slack", "msteams"],
+                   help=adv("webhook payload shape"))
+    g.add_argument("--quiet", action="store_true", help=("less output"))
+
+    s = sub.add_parser("stop", help="ask a running scan to stop, by id")
     s.add_argument("run_id")
-    s.add_argument("--reason", default="", help="recorded on the run as why it stopped")
+    s.add_argument("--engine", default=HOSTED_ENGINE,
+                   help="engine URL (default: %s)" % HOSTED_ENGINE)
+    s.add_argument("--api-key", default=None,
+                   help="licence key; prefer %s" % ci.ENV_API_KEY)
+    s.add_argument("--reason", default="", help="recorded on the run")
     s.add_argument("--engine-timeout", type=float, default=None,
-                   help="engine HTTP timeout in seconds; omitted means a bounded default (10s connect, %ds read)" % int(READ_CEILING_S))
+                   help="engine HTTP timeout in seconds")
 
     v = sub.add_parser("vulnerableapp-findings",
-                       help="print a report's findings in OWASP VulnerableApp's scanner input format")
+                       help="print a report's findings in OWASP VulnerableApp's "
+                            "scanner input format")
     v.add_argument("report", help="report.json written by `run`")
 
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
     if args.command == "vulnerableapp-findings":
         from . import vulnerableapp
         return vulnerableapp.main(args.report)
     api_key = args.api_key or os.environ.get(ci.ENV_API_KEY)
     if not api_key:
         print(f"error: --api-key is required (or set {ci.ENV_API_KEY})",
-             file=sys.stderr)
+              file=sys.stderr)
         return ci.EXIT_USAGE
     if args.command == "stop":
         return stop_run_cli(engine=args.engine, api_key=api_key, run_id=args.run_id,
                             reason=args.reason, engine_timeout=args.engine_timeout)
-    return run_agent(engine=args.engine, api_key=api_key, target=args.target,
-                     user_agent=getattr(args, "user_agent", None),
-                     scope=with_ports(args.target, args.scope, args.ports),
-                     profile=args.profile, risk=args.risk,
-                     max_depth=args.max_depth, out=args.out,
-                     username=args.username, password=args.password,
-                     login_url=args.login_url, mfa_code=args.mfa_code,
-                     login_body=args.login_body,
-                     login_fields=args.login_fields,
-                     additional_login_urls=args.additional_login_urls,
-                     additional_logins=args.additional_logins,
-                     auth_file=args.auth_file,
-                     cookie=args.cookie, header=args.header, bearer=args.bearer,
-                     secondary_cookie=args.secondary_cookie,
-                     secondary_header=args.secondary_header,
-                     secondary_bearer=args.secondary_bearer,
-                     secondary_username=args.secondary_username,
-                     secondary_password=args.secondary_password,
-                     secondary_login_url=args.secondary_login_url,
-                     secondary_login_fields=args.secondary_login_fields,
-                     secondary_additional_login_urls=(
-                         args.secondary_additional_login_urls),
-                     fail_on=args.fail_on, baseline=args.baseline,
-                     fail_on_candidates=args.fail_on_candidates,
-                     require_complete=args.require_complete, deny=args.deny,
-                     allow_internal_targets=args.allow_internal_targets,
-                     test_data=args.test_data,
-                     mailbox=args.mailbox, mailbox_address=args.mailbox_address,
-                     headful=args.headful, allow_destructive=args.allow_destructive,
-                     engine_timeout=args.engine_timeout,
-                     allow_upload_cleanup=args.allow_upload_cleanup,
-                     upload_cleanup_url=args.upload_cleanup_url,
-                     allow_safe_get_replay=args.allow_safe_get_replay,
-                     allow_authz_non_get=args.allow_authz_non_get,
-                     safe_get_urls=args.safe_get_urls,
-                     timeout_ms=args.timeout_ms, max_steps=args.max_steps,
-                     max_seconds=args.max_seconds,
-                     max_safety_incidents=args.max_safety_incidents,
-                     max_rps=args.max_rps,
-                     ca_cert=args.ca_cert,
-                     browser_sandbox=args.browser_sandbox,
-                     verify_target_tls=args.verify_target_tls,
-                     strict_egress=args.strict_egress,
-                     max_capture_bytes=args.max_capture_bytes,
-                     capture_max_actions=args.capture_max_actions,
-                     quiet=args.quiet, browser=args.browser,
-                     proxy_server=args.proxy_server,
-                     proxy_username=args.proxy_username,
-                     proxy_password=args.proxy_password,
-                     proxy_bypass=args.proxy_bypass,
-                     proxy_auth_scheme=args.proxy_auth_scheme,
-                     client_cert=args.client_cert, client_key=args.client_key,
-                     client_cert_origin=args.client_cert_origin,
-                     target_auth=args.target_auth,
-                     target_auth_username=args.target_auth_username,
-                     target_auth_password=args.target_auth_password,
-                     webhook_url=args.webhook_url, pdf=args.pdf)
-
-
-def main(argv: Optional[list[str]] = None) -> int:
-    if typer is None:
-        return _argparse_main(argv)
-
-    app = typer.Typer(add_completion=False, help="SekuScan thin agent")
-
-    def _print_version(value: bool) -> None:
-        if value:
-            print(VERSION_LINE)
-            raise typer.Exit()
-
-    @app.callback()
-    def _root(version: bool = typer.Option(
-            False, "--version", is_eager=True, callback=_print_version,
-            help="print the agent and protocol versions")) -> None:
-        """SekuScan thin agent: executes engine directives, observes, reports back."""
-
-    @app.command()
-    def run(
-        engine: str = typer.Option(..., "--engine",
-                                  help="SekuScan engine base URL"),
-        api_key: Optional[str] = typer.Option(
-            None, "--api-key",
-            help="engine API key; falls back to SEKUSCAN_API_KEY (preferred - "
-                 "argv is visible to anyone on the same host via `ps`)"),
-        target: str = typer.Option(..., help="start URL"),
-        scope: list[str] = typer.Option([], "--scope",
-                                        help="allowed origin (repeatable)"),
-        ports: str = typer.Option("", "--ports",
-                                  help="also scan these ports on every in-scope host "
-                                       "(comma-separated; explicit authorization)"),
-        profile: str = typer.Option("default", hidden=True),
-        risk: int = typer.Option(1, "--risk",
-                                 help=RISK_HELP),
-        max_depth: Optional[int] = typer.Option(
-            None, "--max-depth",
-            help="optional relative URL path-depth limit; omitted means unlimited"),
-        out: str = typer.Option("./runs/latest", help="output directory"),
-        headful: bool = typer.Option(False, "--headful", help="show the browser"),
-        user_agent: Optional[str] = typer.Option(
-            None, "--user-agent",
-            help="override the User-Agent sent to the TARGET; the default "
-                 "identifies SekuScan and its version"),
-        allow_destructive: bool = typer.Option(False, "--allow-destructive"),
-        allow_upload_cleanup: bool = typer.Option(
-            False, "--allow-upload-cleanup",
-            help="allow the explicitly supplied in-scope DELETE cleanup URL"),
-        upload_cleanup_url: Optional[str] = typer.Option(
-            None, "--upload-cleanup-url",
-            help="exact in-scope DELETE URL that removes the agent's test upload"),
-        allow_safe_get_replay: bool = typer.Option(
-            False, "--allow-safe-get-replay",
-            help="allow replay of exact URLs supplied with --safe-get-url"),
-        allow_authz_non_get: bool = typer.Option(
-            False, "--allow-authz-non-get",
-            help="allow exact observed non-GET authorization comparisons"),
-        safe_get_urls: list[str] = typer.Option(
-            [], "--safe-get-url",
-            help="exact observed in-scope GET URL allowed for one replay"),
-        timeout_ms: int = typer.Option(15000, "--timeout-ms"),
-        engine_timeout: Optional[float] = typer.Option(
-            None, "--engine-timeout",
-            help="engine HTTP timeout in seconds; omitted means a bounded default (10s connect, %ds read)" % int(READ_CEILING_S)),
-        max_seconds: Optional[int] = typer.Option(
-            None, "--max-seconds",
-            help=MAX_SECONDS_HELP),
-        max_steps: Optional[int] = typer.Option(
-            None, "--max-actions",
-            help="operator escape hatch; by default the run ends when there is "
-                 "nothing left to test"),
-        browser_sandbox: str = typer.Option(
-            "auto", "--browser-sandbox", help=BROWSER_SANDBOX_HELP),
-        verify_target_tls: bool = typer.Option(
-            False, "--verify-target-tls", help=VERIFY_TLS_HELP),
-        strict_egress: bool = typer.Option(
-            False, "--strict-egress", help=STRICT_EGRESS_HELP),
-        max_capture_bytes: Optional[int] = typer.Option(
-            None, "--max-capture-bytes", help=MAX_CAPTURE_HELP),
-        ca_cert: Optional[str] = typer.Option(
-            None, "--ca-cert",
-            help="PEM bundle for a private CA; makes the probe/API transport "
-                 "VERIFY against it instead of trusting only public roots. "
-                 "Chromium runs its own verifier and is unaffected"),
-        max_rps: float = typer.Option(
-            0.0, "--max-rps",
-            help="per-host ceiling on the scan's own request rate; 0 "
-                 "(default) is unlimited. Honoured by both probe transports"),
-        max_safety_incidents: int = typer.Option(
-            DEFAULT_MAX_SAFETY_INCIDENTS, "--max-safety-incidents",
-            help="abort the run after this many REFUSED out-of-scope events "
-                 "(off-scope navigation, --deny match, off-scope redirect); "
-                 "0 disables the breaker"),
-        capture_max_actions: Optional[int] = typer.Option(
-            None, "--max-discovered-actions",
-            help="optional per-page observer bound; omitted means unlimited"),
-        browser: str = typer.Option("chromium", "--browser"),
-        username: Optional[str] = typer.Option(None, "--username",
-                                               help="log in with this user"),
-        password: Optional[str] = typer.Option(None, "--password",
-                                               help="password for --username"),
-        login_url: Optional[str] = typer.Option(
-            None, "--login-url", help="login page (found automatically when omitted)"),
-        login_body: Optional[str] = typer.Option(
-            None, "--login-body",
-            help="JSON document to POST to --login-url instead of filling a "
-                 "form; {username} and {password} are substituted"),
-        login_fields: Optional[str] = typer.Option(
-            None, "--login-fields",
-            help="JSON object of URL-encoded form fields to POST to "
-                 "--login-url; {username} and {password} are substituted"),
-        additional_login_urls: list[str] = typer.Option(
-            [], "--additional-login-url",
-            help="additional API login endpoint using the same explicit "
-                 "credentials and form fields (repeatable)"),
-        additional_logins: Optional[str] = typer.Option(
-            None, "--additional-login",
-            help="JSON array of additional primary login profiles; each has "
-                 "url, username, password, and body or fields"),
-        mfa_code: Optional[str] = typer.Option(
-            None, "--mfa-code",
-            help="static second-factor code to submit if challenged after "
-                 "login (a backup code, or one copied from an authenticator "
-                 "app for this run)"),
-        auth_file: Optional[str] = typer.Option(
-            None, "--auth-file",
-            help="JSON file with username/password/cookies/headers"),
-        cookie: list[str] = typer.Option([], "--cookie",
-                                         help="name=value session cookie"),
-        header: list[str] = typer.Option([], "--header",
-                                         help="'Name: value' for every request"),
-        bearer: Optional[str] = typer.Option(None, "--bearer", help="bearer token"),
-        secondary_cookie: list[str] = typer.Option(
-            [], "--secondary-cookie",
-            help="session cookie for the optional secondary identity"),
-        secondary_header: list[str] = typer.Option(
-            [], "--secondary-header",
-            help="header for the optional secondary identity"),
-        secondary_bearer: Optional[str] = typer.Option(
-            None, "--secondary-bearer",
-            help="bearer token for the optional secondary identity"),
-        secondary_username: Optional[str] = typer.Option(
-            None, "--secondary-username",
-            help="log in as the optional secondary identity"),
-        secondary_password: Optional[str] = typer.Option(
-            None, "--secondary-password",
-            help="password for --secondary-username"),
-        secondary_login_url: Optional[str] = typer.Option(
-            None, "--secondary-login-url",
-            help="login page for the optional secondary identity"),
-        secondary_login_fields: Optional[str] = typer.Option(
-            None, "--secondary-login-fields",
-            help="JSON object of URL-encoded form fields for the optional "
-                 "secondary identity"),
-        secondary_additional_login_urls: list[str] = typer.Option(
-            [], "--secondary-additional-login-url",
-            help="additional secondary login endpoint using the same form "
-                 "fields (repeatable)"),
-        deny: list[str] = typer.Option(
-            [], "--deny",
-            help="never request urls containing this substring (repeatable)"),
-        mailbox: Optional[str] = typer.Option(None, "--mailbox", help="the operator's test mailbox (a Mailpit URL) for password reset and one-time-code checks; the agent reads it and sends the engine only new mail for --mailbox-address"),
-        mailbox_address: Optional[str] = typer.Option(
-            None, "--mailbox-address", help="the address the scan's test accounts receive mail at; {level} stands for a number in the URL, as in level{level}_user1@example.com"),
-        test_data: list[str] = typer.Option(
-            [], "--test-data",
-            help='a value the operator authorises, named exactly: \'{"path":'
-                 '"/cart/coupon","field":"code","value":"SAVE10","replays":2}\' '
-                 "(repeatable; shown in the report)"),
-        allow_internal_targets: bool = typer.Option(
-            False, "--allow-internal-targets",
-            help="acknowledge and permit a target/scope naming a loopback, "
-                 "link-local, private, or reserved address - refused by "
-                 "default"),
-        proxy_server: Optional[str] = typer.Option(
-            None, "--proxy-server",
-            help="enterprise proxy the browser sends all traffic through, "
-                 "e.g. http://proxy.corp.example:8080"),
-        proxy_username: Optional[str] = typer.Option(
-            None, "--proxy-username", help="basic-auth username for --proxy-server"),
-        proxy_password: Optional[str] = typer.Option(
-            None, "--proxy-password", help="basic-auth password for --proxy-server"),
-        proxy_bypass: Optional[str] = typer.Option(
-            None, "--proxy-bypass",
-            help="comma-separated hosts the proxy should NOT be used for, "
-                 "e.g. localhost,*.internal.example"),
-        proxy_auth_scheme: str = typer.Option(
-            "basic", "--proxy-auth-scheme",
-            help="how to authenticate to --proxy-server ITSELF (not the "
-                 "target) when it challenges the CONNECT with a 407: "
-                 "basic/digest/ntlm/negotiate. Chromium only ever attempts "
-                 "Basic on its own, so digest/ntlm/negotiate route through "
-                 "the local relay"),
-        client_cert: Optional[str] = typer.Option(
-            None, "--client-cert",
-            help="PEM client certificate for mutual TLS, with --client-key "
-                 "and --client-cert-origin"),
-        client_key: Optional[str] = typer.Option(
-            None, "--client-key", help="PEM private key for --client-cert"),
-        client_cert_origin: Optional[str] = typer.Option(
-            None, "--client-cert-origin",
-            help="origin (scheme://host[:port]) the client certificate is "
-                 "presented to; required alongside --client-cert/--client-key"),
-        target_auth: Optional[str] = typer.Option(
-            None, "--target-auth",
-            help="authenticate TO THE TARGET (not a proxy) before "
-                 "scanning; requires --target-auth-username and "
-                 "--target-auth-password. NTLM is supported"),
-        target_auth_username: Optional[str] = typer.Option(
-            None, "--target-auth-username",
-            help="'DOMAIN\\user' for --target-auth (case sent verbatim)"),
-        target_auth_password: Optional[str] = typer.Option(
-            None, "--target-auth-password",
-            help="password for --target-auth-username"),
-        webhook_url: Optional[str] = typer.Option(
-            None, "--webhook-url",
-            help="POST a JSON completion summary here when the run "
-                 "finishes - a Slack incoming webhook, a Jira automation "
-                 "rule, or any HTTP-based SIEM/ticketing intake"),
-        webhook_format: str = typer.Option(
-            "generic", "--webhook-format",
-            help="webhook payload shape: generic (flat JSON - what a Jira "
-                 "automation rule or SIEM HTTP source wants), slack (Block "
-                 "Kit), or msteams (MessageCard)"),
-        pdf: bool = typer.Option(
-            False, "--pdf",
-            help="also render report.pdf, using the report's own print "
-                 "stylesheet through a headless browser"),
-        fail_on: str = typer.Option(
-            "none", "--fail-on",
-            help="exit non-zero on a new finding at or above this severity"),
-        fail_on_candidates: bool = typer.Option(False, "--fail-on-candidates"),
-        require_complete: bool = typer.Option(
-            False, "--require-complete",
-            help="exit 4 if the run did not achieve complete coverage"),
-        baseline: Optional[str] = typer.Option(
-            None, "--baseline",
-            help="previous report.json; only new findings fail the build"),
-        quiet: bool = typer.Option(False, "--quiet"),
-    ) -> None:
-        resolved_api_key = api_key or os.environ.get(ci.ENV_API_KEY)
-        if not resolved_api_key:
-            print(f"error: --api-key is required (or set {ci.ENV_API_KEY})",
-                 file=sys.stderr)
-            raise typer.Exit(ci.EXIT_USAGE)
-        code = run_agent(engine=engine, api_key=resolved_api_key, target=target,
-                         user_agent=user_agent,
-                         scope=with_ports(target, list(scope),
-                                          [int(p) for p in ports.split(",") if p]),
-                         profile=profile, risk=risk,
-                         max_depth=max_depth, out=out,
-                         headful=headful,
-                         allow_destructive=allow_destructive, timeout_ms=timeout_ms,
-                         engine_timeout=engine_timeout,
-                         allow_upload_cleanup=allow_upload_cleanup,
-                         upload_cleanup_url=upload_cleanup_url,
-                         allow_safe_get_replay=allow_safe_get_replay,
-                         allow_authz_non_get=allow_authz_non_get,
-                         safe_get_urls=list(safe_get_urls),
-                         max_steps=max_steps, max_seconds=max_seconds,
-                         max_safety_incidents=max_safety_incidents,
-                         max_rps=max_rps,
-                         ca_cert=ca_cert,
-                         browser_sandbox=browser_sandbox,
-                         verify_target_tls=verify_target_tls,
-                         strict_egress=strict_egress,
-                         max_capture_bytes=max_capture_bytes,
-                         capture_max_actions=capture_max_actions,
-                         quiet=quiet, browser=browser,
-                         username=username, password=password,
-                         login_url=login_url, mfa_code=mfa_code,
-                         login_body=login_body,
-                         login_fields=login_fields,
-                         additional_login_urls=list(additional_login_urls),
-                         additional_logins=additional_logins,
-                         auth_file=auth_file,
-                         cookie=list(cookie), header=list(header), bearer=bearer,
-                         secondary_cookie=list(secondary_cookie),
-                         secondary_header=list(secondary_header),
-                         secondary_bearer=secondary_bearer,
-                         secondary_username=secondary_username,
-                         secondary_password=secondary_password,
-                         secondary_login_url=secondary_login_url,
-                         secondary_login_fields=secondary_login_fields,
-                         secondary_additional_login_urls=(
-                             list(secondary_additional_login_urls)),
-                         fail_on=fail_on, baseline=baseline,
-                         fail_on_candidates=fail_on_candidates,
-                         require_complete=require_complete, deny=list(deny),
-                         allow_internal_targets=allow_internal_targets,
-                         test_data=list(test_data),
-                         mailbox=mailbox, mailbox_address=mailbox_address,
-                         proxy_server=proxy_server,
-                         proxy_username=proxy_username,
-                         proxy_password=proxy_password,
-                         proxy_bypass=proxy_bypass,
-                         proxy_auth_scheme=proxy_auth_scheme,
-                         client_cert=client_cert, client_key=client_key,
-                         client_cert_origin=client_cert_origin,
-                         target_auth=target_auth,
-                         target_auth_username=target_auth_username,
-                         target_auth_password=target_auth_password,
-                         webhook_url=webhook_url,
-                         webhook_format=webhook_format, pdf=pdf)
-        raise typer.Exit(code)
-
-    @app.command()
-    def stop(
-        engine: str = typer.Option(..., "--engine",
-                                  help="SekuScan engine base URL"),
-        run_id: str = typer.Argument(..., help="id of the run to stop"),
-        api_key: Optional[str] = typer.Option(
-            None, "--api-key",
-            help="engine API key; falls back to SEKUSCAN_API_KEY"),
-        reason: str = typer.Option(
-            "", "--reason", help="recorded on the run as why it stopped"),
-        engine_timeout: Optional[float] = typer.Option(
-            None, "--engine-timeout",
-            help="engine HTTP timeout in seconds; omitted means a bounded default (10s connect, %ds read)" % int(READ_CEILING_S)),
-    ) -> None:
-        """Ask a running scan to stop gracefully, by id - no process access required."""
-        resolved_api_key = api_key or os.environ.get(ci.ENV_API_KEY)
-        if not resolved_api_key:
-            print(f"error: --api-key is required (or set {ci.ENV_API_KEY})",
-                 file=sys.stderr)
-            raise typer.Exit(ci.EXIT_USAGE)
-        code = stop_run_cli(engine=engine, api_key=resolved_api_key, run_id=run_id,
-                            reason=reason, engine_timeout=engine_timeout)
-        raise typer.Exit(code)
-
-    @app.command("vulnerableapp-findings")
-    def vulnerableapp_findings(
-        report: str = typer.Argument(..., help="report.json written by `run`"),
-    ) -> None:
-        """Print a report's findings in OWASP VulnerableApp's scanner input format."""
-        from . import vulnerableapp
-        raise typer.Exit(vulnerableapp.main(report))
-
-    try:
-        # with standalone_mode=False click *returns* the exit code from
-        # typer.Exit instead of raising, so the return value is the verdict
-        result = app(args=argv, standalone_mode=False)
-        if isinstance(result, int):
-            return result
-    except SystemExit as exc:
-        return int(exc.code or 0)
-    except Exception as exc:
-        code = getattr(exc, "exit_code", None)
-        if code is None:
-            raise
-        # click raises Exit for a clean, non-zero finish (our --fail-on gate);
-        # only a UsageError carries a message worth printing
-        message = getattr(exc, "format_message", None)
-        if message is not None:
-            print(f"error: {message()}", file=sys.stderr)
-        return int(code)
-    return 0
+    options = dict(vars(args))
+    scope = with_ports(args.target, options.pop("scope"), options.pop("ports"))
+    for name in ("command", "api_key"):
+        options.pop(name)
+    return run_agent(api_key=api_key, scope=scope,
+                     allow_upload_cleanup=bool(args.upload_cleanup_url),
+                     allow_safe_get_replay=bool(args.safe_get_urls),
+                     **options)
 
 
 if __name__ == "__main__":

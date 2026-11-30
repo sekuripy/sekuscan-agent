@@ -31,7 +31,7 @@ Linux and macOS:
 ```
 sudo apt install python3-venv libatomic1    # Ubuntu and Debian only
 python3 -m venv ~/sekuscan-agent
-~/sekuscan-agent/bin/pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.10/sekuscan_agent-0.2.10-py3-none-any.whl
+~/sekuscan-agent/bin/pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.11/sekuscan_agent-0.2.11-py3-none-any.whl
 ~/sekuscan-agent/bin/playwright install --with-deps chromium
 ```
 
@@ -39,7 +39,7 @@ Windows (PowerShell):
 
 ```
 py -m venv sekuscan-agent
-sekuscan-agent\Scripts\pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.10/sekuscan_agent-0.2.10-py3-none-any.whl
+sekuscan-agent\Scripts\pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.11/sekuscan_agent-0.2.11-py3-none-any.whl
 sekuscan-agent\Scripts\playwright install chromium
 ```
 
@@ -53,7 +53,7 @@ run a scan and write the report to `./report`:
 ```
 mkdir -p report
 docker run --rm --user "$(id -u):$(id -g)" -e SEKUSCAN_API_KEY -v "$PWD/report:/report" \
-  ghcr.io/sekuripy/sekuscan-agent:v0.2.10 run --engine https://api.sekuscan.com \
+  ghcr.io/sekuripy/sekuscan-agent:v0.2.11 run \
   --target https://app.example.com/ --verify-target-tls --out /report
 ```
 
@@ -78,8 +78,8 @@ Download them next to the wheel and run:
 
 ```
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify sekuscan_agent-0.2.10-py3-none-any.whl -R sekuripy/sekuscan-agent
-pip install -c requirements.lock sekuscan_agent-0.2.10-py3-none-any.whl
+gh attestation verify sekuscan_agent-0.2.11-py3-none-any.whl -R sekuripy/sekuscan-agent
+pip install -c requirements.lock sekuscan_agent-0.2.11-py3-none-any.whl
 ```
 
 `gh` is the [GitHub CLI](https://cli.github.com/).
@@ -96,7 +96,7 @@ Linux and macOS:
 
 ```
 export SEKUSCAN_API_KEY=...
-~/sekuscan-agent/bin/sekuscan-agent run --engine https://api.sekuscan.com \
+~/sekuscan-agent/bin/sekuscan-agent run \
   --target https://app.example.com/ --verify-target-tls --out ./report
 ```
 
@@ -104,7 +104,7 @@ Windows (PowerShell):
 
 ```
 $env:SEKUSCAN_API_KEY = "..."
-sekuscan-agent\Scripts\sekuscan-agent run --engine https://api.sekuscan.com `
+sekuscan-agent\Scripts\sekuscan-agent run `
   --target https://app.example.com/ --verify-target-tls --out .\report
 ```
 
@@ -114,8 +114,30 @@ machine (127.0.0.1), add `--allow-internal-targets`.
 For authenticated scans, use a dedicated test account with only the rights
 the scan needs. Do not use an administrator's own account.
 
-`sekuscan-agent run --help` lists every option. `sekuscan-agent --version`
-prints the version.
+`sekuscan-agent run -h` lists the common options and `sekuscan-agent run -hh`
+lists all of them. `sekuscan-agent --version` prints the version.
+
+### Logging in
+
+Put the test accounts in a JSON file and pass it with `--auth-file`:
+
+```json
+{
+  "username": "qa-user",
+  "password": "...",
+  "login_url": "https://app.example.com/login",
+  "secondary": {
+    "username": "qa-user2",
+    "password": "...",
+    "login_url": "https://app.example.com/login"
+  }
+}
+```
+
+The second account is optional. With it, the scan checks whether one user
+can read or change the other user's data. Any login option can go in the
+file, written without the dashes and with `_` for `-`, such as `login_url`
+or `cookies`. An option given on the command line wins over the file.
 
 ## Running in CI
 
@@ -131,12 +153,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.10/sekuscan_agent-0.2.10-py3-none-any.whl
+          pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.11/sekuscan_agent-0.2.11-py3-none-any.whl
           playwright install --with-deps chromium
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./start-the-app-under-test.sh &
       - run: |
-          sekuscan-agent run --engine https://api.sekuscan.com \
+          sekuscan-agent run \
             --target http://127.0.0.1:8080/ --allow-internal-targets \
             --out ./report
         env:
@@ -253,8 +275,8 @@ clicks and submits forms like a user, and sends test inputs. It does not
 upload files, send DELETE requests, or send writes the engine has not
 declared read-only.
 
-- Uploads need `--risk 2`. Deleting an upload also needs
-  `--allow-upload-cleanup` and the exact URL.
+- Uploads need `--risk 2`. Deleting an upload also needs its exact URL in
+  `--upload-cleanup-url`.
 - Submitting a form with added fields or a changed method needs `--risk 2`
   or `--allow-destructive`.
 - DELETE requests and request bodies carrying a file need `--risk 2`.

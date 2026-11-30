@@ -236,6 +236,31 @@ def resolve_secret(value: Optional[str]) -> Optional[str]:
     return secret
 
 
+def read_auth_file(auth_file: Optional[str]) -> dict[str, Any]:
+    """The `--auth-file` object, `{}` without one.
+
+    A missing, unreadable or malformed file is reported as an operator error
+    naming the file, not as a traceback. It is raised as
+    `SecretResolutionError`, which the CLI already renders that way.
+    """
+    if not auth_file:
+        return {}
+    try:
+        with open(auth_file, encoding="utf-8") as fh:
+            data = json.load(fh) or {}
+    except OSError as exc:
+        raise SecretResolutionError(
+            "could not read --auth-file %s: %s" % (auth_file, exc))
+    except ValueError as exc:
+        raise SecretResolutionError(
+            "--auth-file %s is not valid JSON: %s" % (auth_file, exc))
+    if not isinstance(data, dict) or not isinstance(data.get("secondary", {}), dict):
+        raise SecretResolutionError(
+            "--auth-file %s must contain a JSON object, and its \"secondary\" "
+            "an object too" % auth_file)
+    return data
+
+
 def resolve_auth(username: Optional[str], password: Optional[str],
                  login_url: Optional[str], auth_file: Optional[str],
                  cookies: Optional[list[str]] = None,
@@ -247,23 +272,7 @@ def resolve_auth(username: Optional[str], password: Optional[str],
                  additional_login_urls: Optional[list[str]] = None,
                  additional_logins: Optional[str] = None) -> AuthInput:
     """Flags win, then the auth file, then environment variables."""
-    data: dict[str, Any] = {}
-    if auth_file:
-        # A missing, unreadable or malformed `--auth-file` is reported as an
-        # operator error naming the file, not as a traceback. It is raised as
-        # `SecretResolutionError`, which the CLI already renders that way.
-        try:
-            with open(auth_file, encoding="utf-8") as fh:
-                data = json.load(fh) or {}
-        except OSError as exc:
-            raise SecretResolutionError(
-                "could not read --auth-file %s: %s" % (auth_file, exc))
-        except ValueError as exc:
-            raise SecretResolutionError(
-                "--auth-file %s is not valid JSON: %s" % (auth_file, exc))
-        if not isinstance(data, dict):
-            raise SecretResolutionError(
-                "--auth-file %s must contain a JSON object" % auth_file)
+    data = read_auth_file(auth_file)
 
     def pick(flag: Optional[str], key: str, env: Optional[str]) -> Optional[str]:
         # `resolve_secret` wraps the whole precedence, so a `cmd:` reference
@@ -272,7 +281,7 @@ def resolve_auth(username: Optional[str], password: Optional[str],
         if flag:
             return resolve_secret(flag)
         if data.get(key):
-            return resolve_secret(str(data[key]))
+            return resolve_secret(_text(data[key]))
         return resolve_secret(os.environ.get(env)) if env else None
 
     raw_logins = additional_logins or data.get("additional_logins")
@@ -290,7 +299,7 @@ def resolve_auth(username: Optional[str], password: Optional[str],
                 parsed = {}
                 for key in ("url", "username", "password", "body", "fields"):
                     if document.get(key) is not None:
-                        parsed[key] = resolve_secret(str(document[key]))
+                        parsed[key] = resolve_secret(_text(document[key]))
                 if ("body" in parsed) != ("fields" in parsed):
                     parsed_logins.append(parsed)
 
@@ -319,21 +328,46 @@ def resolve_auth(username: Optional[str], password: Optional[str],
 def resolve_secondary_auth(username: Optional[str], password: Optional[str],
                            login_url: Optional[str],
                            login_fields: Optional[str] = None,
-                           additional_login_urls: Optional[list[str]] = None
-                           ) -> AuthInput:
-    """Resolve the opt-in second identity without inheriting primary auth."""
-    # The second identity resolves vault references too, so that it does not
-    # silently fail to authenticate.
+                           additional_login_urls: Optional[list[str]] = None,
+                           cookies: Optional[list[str]] = None,
+                           headers: Optional[list[str]] = None,
+                           bearer: Optional[str] = None,
+                           auth_file: Optional[str] = None) -> AuthInput:
+    """Resolve the opt-in second identity without inheriting primary auth.
+
+    Arguments win, then the auth file's `"secondary"` object (the same keys
+    as the primary identity), then environment variables."""
+    data = read_auth_file(auth_file).get("secondary") or {}
+
+    def pick(value: Optional[str], key: str, env: Optional[str] = None) -> Optional[str]:
+        # vault references resolve here too, so that the second identity does
+        # not silently fail to authenticate
+        return resolve_secret(value or _text(data.get(key)) or
+                              (os.environ.get(env) if env else None))
+
     return AuthInput(
-        username=resolve_secret(username or os.environ.get(ENV_USERNAME2)),
-        password=resolve_secret(password or os.environ.get(ENV_PASSWORD2)),
-        login_url=resolve_secret(login_url or os.environ.get(ENV_LOGIN_URL2)),
-        login_fields=resolve_secret(login_fields),
+        username=pick(username, "username", ENV_USERNAME2),
+        password=pick(password, "password", ENV_PASSWORD2),
+        login_url=pick(login_url, "login_url", ENV_LOGIN_URL2),
+        login_fields=pick(login_fields, "login_fields"),
+        bearer=pick(bearer, "bearer"),
+        cookies=_resolve_pairs(list(cookies or []) or _as_list(data.get("cookies"))),
+        headers=_resolve_pairs(list(headers or []) or _as_list(data.get("headers"))),
         additional_login_urls=[resolve_secret(url) or "" for url in
                                (list(additional_login_urls or []) or
+                                _as_list(data.get("additional_login_urls")) or
                                 _as_list(os.environ.get(
                                     ENV_ADDITIONAL_LOGIN_URLS2))) if url],
     )
+
+
+def _text(value: Any) -> Optional[str]:
+    """An auth-file value as the string a flag would carry: a login body or
+    form-field template may be written as a JSON object instead of a string
+    holding one."""
+    if value is None or value == "":
+        return None
+    return json.dumps(value) if isinstance(value, (dict, list)) else str(value)
 
 
 def _as_list(value: Any) -> list[str]:

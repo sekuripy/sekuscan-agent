@@ -23,22 +23,27 @@ from sekuscan.protocol.models import (
 
 # --- 1. --version -----------------------------------------------------------
 
-def _version_output(typer_on):
-    out = io.StringIO()
-    with patch.object(cli, "typer", cli.typer if typer_on else None), \
-            contextlib.redirect_stdout(out):
-        try:
-            code = cli.main(["--version"])
-        except SystemExit as exc:
-            code = exc.code
-    assert code in (0, None)
-    return out.getvalue().strip()
-
-
 def test_version_prints_agent_and_protocol_and_exits_zero():
-    want = "sekuscan-agent %s (protocol %s)" % (AGENT_VERSION, PROTOCOL_VERSION)
-    assert _version_output(True) == want      # typer parser
-    assert _version_output(False) == want     # argparse fallback
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.main(["--version"])
+    assert code == 0
+    assert out.getvalue().strip() == "sekuscan-agent %s (protocol %s)" % (
+        AGENT_VERSION, PROTOCOL_VERSION)
+
+
+def test_h_lists_the_basics_and_hh_lists_everything():
+    def help_text(flag):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert cli.main(["run", flag]) == 0
+        return out.getvalue()
+
+    short, full = help_text("-h"), help_text("-hh")
+    assert "--target" in short and "--auth-file" in short and "-hh" in short
+    assert "--proxy-auth-scheme" not in short and "--mfa-code" not in short
+    assert "--proxy-auth-scheme" in full and "--mfa-code" in full
+    assert "-hh" not in full
 
 
 # --- 2. risk wording ---------------------------------------------------------
