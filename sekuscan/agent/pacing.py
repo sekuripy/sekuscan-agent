@@ -34,9 +34,9 @@ _lock = threading.Lock()
 _max_rps: float = 0.0
 #: host (or learned scope) -> the monotonic time the next request may start.
 _next_slot: dict[str, float] = {}
-#: Ceilings LEARNED from the target's own 429s, per host + directory of the
-#: refused path (`scope_key`), so a rate-limited `/login` does not slow the
-#: rest of the site.
+#: Ceilings LEARNED from the target's own 429s, per host + refused path
+#: (`scope_key`), so a rate-limited `/login` does not slow the rest of the
+#: site.
 #: Reacting to each 429 with a pause and a retry is not enough on its own:
 #: the next batch went out at full rate and was refused again (the hostile
 #: corpus's `/rl/`, 6 per second, drew ~55 429s per run against a bound of 40).
@@ -66,13 +66,16 @@ def configure(max_rps: float) -> None:
 
 
 def scope_key(url: str) -> str:
-    """`host:port/directory/`, the unit a learned ceiling applies to.
+    """`host:port/path`, the unit a learned ceiling applies to: the refused
+    path itself, query dropped.
 
-    The refused path minus its last segment, so `/rl/` and `/rl/more` share
-    one ceiling; a one-segment path (`/login`) is its own. Not the first
-    segment: an app under a context path has ONE first segment, and a
-    single 429 from one endpoint's one-at-a-time lock paced the whole
-    application at ~6 req/s - a 27 min scan took 61.
+    Not wider. A 429 is as often a one-at-a-time lock on one endpoint as a
+    limiter on a whole area, and a ceiling wider than the refused path
+    slows everything beside it: keyed by first segment, one 429 paced an
+    application under a context path at ~6 req/s for the rest of the scan
+    (27 min took 61); keyed by directory it still cost 10 minutes. A limiter
+    that covers several paths refuses each of them once and is learned
+    there too.
     """
     host = host_key(url)
     if not host:
@@ -82,8 +85,7 @@ def scope_key(url: str) -> str:
         path = urlparse(url).path or "/"
     except ValueError:
         path = "/"
-    head = path.rpartition("/")[0]
-    return "%s%s" % (host, head + "/" if head else path)
+    return host + path
 
 
 def learn(url: str, window_s: float) -> None:

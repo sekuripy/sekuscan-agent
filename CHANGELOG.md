@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.14
+
+- A 429 now slows down only the URL that was refused. In 0.2.13 it still
+  slowed every URL in the same folder, which made a scan of OWASP
+  VulnerableApp take 41 minutes instead of 31. It is back to 31.
+
 ## 0.2.13
 
 - A 429 now slows down only the folder of the refused URL. Since 0.2.10 it
