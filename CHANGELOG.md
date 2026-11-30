@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.13
+
+- A 429 now slows down only the folder of the refused URL. Since 0.2.10 it
+  slowed everything under the URL's first path segment, so for an
+  application under a context path such as `/app/`, one 429 slowed the
+  whole application. A scan of OWASP VulnerableApp took 61 minutes instead
+  of 27 because of this.
+
 ## 0.2.12
 
 - The options removed in 0.2.11 (`--secondary-*`, `--allow-upload-cleanup`,
