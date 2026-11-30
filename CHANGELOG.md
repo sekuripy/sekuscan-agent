@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.15
+
+- `sekuscan-agent selftest` checks that an install can scan: the engine
+  answers and speaks this agent's protocol, the licence key is accepted, and
+  the browser starts and runs JavaScript. It runs no scan and uses no quota.
+
 ## 0.2.14
 
 - A 429 now slows down only the URL that was refused. In 0.2.13 it still

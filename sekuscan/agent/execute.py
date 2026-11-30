@@ -1806,6 +1806,10 @@ def _content_length(headers: dict[str, str]) -> Optional[int]:
 
 _RATE_LIMIT_STATUSES = (429, 503)
 _RATE_LIMIT_MAX_SLEEP_S = 10.0     # never stall a scan on one hostile host
+# ponytail: the backoff sleeps the worker and its streak is per host, so one
+# page's 429s pause requests to every page. Measured harmless so far (an
+# always-429 page: ~1 s per refusal); scope it to the path through `pacing`
+# if a target ever shows the whole scan waiting on one page.
 
 #: Highest exponent the backoff will ever evaluate. Past this the
 #: `min()` below returns the ceiling anyway, so a larger shift buys

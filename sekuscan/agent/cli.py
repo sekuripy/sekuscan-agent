@@ -2086,6 +2086,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     s.add_argument("--engine-timeout", type=float, default=None,
                    help="engine HTTP timeout in seconds")
 
+    t = sub.add_parser("selftest", help="check this install can scan: engine, key, browser")
+    t.add_argument("--engine", default=HOSTED_ENGINE, metavar="URL",
+                   help="engine URL (default: %s)" % HOSTED_ENGINE)
+    t.add_argument("--api-key", default=None, metavar="KEY",
+                   help="licence key; prefer %s" % ci.ENV_API_KEY)
+    t.add_argument("--browser", default="chromium", choices=["chromium", "firefox", "webkit"])
+    t.add_argument("--browser-sandbox", choices=("auto", "on", "off"), default="auto")
+    t.add_argument("--proxy-server", default=None, metavar="URL")
+    t.add_argument("--proxy-username", default=None)
+    t.add_argument("--proxy-password", default=None)
+    t.add_argument("--proxy-bypass", default=None)
+    t.add_argument("--proxy-auth-scheme", default="basic",
+                   choices=["basic", "digest", "ntlm", "negotiate"])
+    t.add_argument("--ca-cert", default=None)
+
     v = sub.add_parser("vulnerableapp-findings",
                        help="print a report's findings in OWASP VulnerableApp's "
                             "scanner input format")
@@ -2103,6 +2118,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"error: --api-key is required (or set {ci.ENV_API_KEY})",
               file=sys.stderr)
         return ci.EXIT_USAGE
+    if args.command == "selftest":
+        from . import selftest
+        with EngineClient(args.engine, api_key, **_engine_link(
+                args.engine, args.proxy_server, args.proxy_username, args.proxy_password,
+                args.proxy_auth_scheme, args.proxy_bypass, args.ca_cert)) as client:
+            return selftest.run(client, args.engine, args.browser, args.browser_sandbox)
     if args.command == "stop":
         return stop_run_cli(engine=args.engine, api_key=api_key, run_id=args.run_id,
                             reason=args.reason, engine_timeout=args.engine_timeout)

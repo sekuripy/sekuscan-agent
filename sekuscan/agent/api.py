@@ -159,6 +159,19 @@ class EngineClient:
         resp.raise_for_status()
         return resp.json()
 
+    def key_accepted(self) -> bool:
+        """Does the engine accept this licence key? Lists the key's own runs,
+        which creates nothing and uses no quota (`selftest`)."""
+        try:
+            resp = self._fresh().get(f"{self.base_url}/v1/runs", headers={"X-API-Key": self.api_key})
+        except httpx.HTTPError as exc:
+            raise EngineUnreachable(f"engine unreachable: {exc}") from exc
+        if resp.status_code in (401, 403):
+            return False
+        if resp.status_code >= 400:
+            raise EngineError(f"{resp.status_code} /v1/runs: {resp.text[:200]}")
+        return True
+
     def create_run(self, req: RunCreateRequest) -> RunCreateResponse:
         data = self._post("/v1/runs", req.model_dump(),
                           headers={"X-API-Key": self.api_key})
