@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.12
+
+- The options removed in 0.2.11 (`--secondary-*`, `--allow-upload-cleanup`,
+  `--allow-safe-get-replay`) are accepted again, so commands written for
+  earlier versions keep working. They are no longer listed in the help.
+
 ## 0.2.11
 
 - `sekuscan-agent run -h` lists the common options and `-hh` lists all of

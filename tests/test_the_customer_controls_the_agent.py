@@ -46,6 +46,31 @@ def test_h_lists_the_basics_and_hh_lists_everything():
     assert "-hh" not in full
 
 
+def test_a_command_handed_out_before_0_2_11_still_runs():
+    """the target application's workflow pulls :latest with the --secondary-*
+    flags; removing them broke it. They stay accepted, unlisted."""
+    seen = {}
+    argv = ["run", "--engine", "https://api.sekuscan.com",
+            "--target", "http://127.0.0.1/the target application/", "--api-key", "k",
+            "--allow-internal-targets", "--risk", "3", "--allow-destructive",
+            "--max-safety-incidents", "0", "--auth-file", "/auth.json",
+            "--secondary-username", "Alice", "--secondary-password", "pw",
+            "--secondary-login-url", "http://127.0.0.1/the target application/IDORVulnerability/LEVEL_1",
+            "--secondary-login-fields", '{"username":"{username}"}',
+            "--secondary-additional-login-url", "http://127.0.0.1/a",
+            "--secondary-additional-login-url", "http://127.0.0.1/b",
+            "--allow-upload-cleanup", "--allow-safe-get-replay",
+            "--deny", "/scanner/dast", "--out", "/report"]
+    with patch.object(cli, "run_agent", lambda **kw: seen.update(kw) or 0):
+        assert cli.main(argv) == 0
+    assert seen["secondary_username"] == "Alice"
+    assert seen["secondary_additional_login_urls"] == ["http://127.0.0.1/a",
+                                                       "http://127.0.0.1/b"]
+    # the URL is the opt-in; the old bare flag grants nothing by itself
+    assert seen["allow_upload_cleanup"] is False
+    assert seen["allow_safe_get_replay"] is False
+
+
 # --- 2. risk wording ---------------------------------------------------------
 
 def test_level_one_is_not_called_read_only():

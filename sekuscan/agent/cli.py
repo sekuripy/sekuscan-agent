@@ -2064,6 +2064,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help=adv("webhook payload shape"))
     g.add_argument("--quiet", action="store_true", help=("less output"))
 
+    # Removed in 0.2.11 and still accepted, unlisted: workflows already handed
+    # out use them. The auth file's "secondary" object and the cleanup /
+    # safe-GET URLs replace them.
+    for name in ("username", "password", "login-url", "login-fields", "bearer"):
+        r.add_argument("--secondary-" + name, default=None, help=S)
+    for name in ("cookie", "header"):
+        r.add_argument("--secondary-" + name, action="append", default=[], help=S)
+    r.add_argument("--secondary-additional-login-url", action="append", default=[],
+                   dest="secondary_additional_login_urls", help=S)
+    r.add_argument("--allow-upload-cleanup", action="store_true", help=S)
+    r.add_argument("--allow-safe-get-replay", action="store_true", help=S)
+
     s = sub.add_parser("stop", help="ask a running scan to stop, by id")
     s.add_argument("run_id")
     s.add_argument("--engine", default=HOSTED_ENGINE,
@@ -2098,9 +2110,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     scope = with_ports(args.target, options.pop("scope"), options.pop("ports"))
     for name in ("command", "api_key"):
         options.pop(name)
+    options["allow_upload_cleanup"] = bool(args.upload_cleanup_url)
+    options["allow_safe_get_replay"] = bool(args.safe_get_urls)
     return run_agent(api_key=api_key, scope=scope,
-                     allow_upload_cleanup=bool(args.upload_cleanup_url),
-                     allow_safe_get_replay=bool(args.safe_get_urls),
                      **options)
 
 
