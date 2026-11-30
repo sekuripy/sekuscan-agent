@@ -9,11 +9,6 @@ permissions:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    # GitHub's hosted macOS runners are often unavailable ("The job was not
-    # acquired by Runner of type hosted"), which turned main red twice with
-    # every test passing. macOS does not fail this run; release.yml runs the
-    # same macOS tests and publishes nothing unless they pass.
-    continue-on-error: ${{ startsWith(matrix.os, 'macos') }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,7 +68,6 @@ jobs:
   # as written (minus the Ubuntu/Debian apt line) on the stock runner.
   readme-install-macos:
     runs-on: macos-latest
-    continue-on-error: true   # see the note on `test`
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
