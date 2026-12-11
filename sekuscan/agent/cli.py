@@ -29,6 +29,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -562,6 +563,155 @@ def with_ports(target: str, scope: list[str], ports: list[int]) -> list[str]:
 #: How long past `--max-seconds` the agent waits for the engine to stop first.
 MAX_SECONDS_GRACE_S = 30
 
+#: How many of the most recent probes the unresponsive-target breaker weighs,
+#: and the share of them that must have got NO RESPONSE AT ALL before it ends
+#: the engagement.
+#:
+#: A scan can knock a single-worker application over, and when it does there
+#: is nothing to be learned by spending the rest of the budget on a host that
+#: has stopped answering. Measured against a Rails 5 application in
+#: development mode behind `puma 3.12` with `threads 5,5`: it answered in
+#: 10ms before the scan, was unreachable fourteen seconds in, and never
+#: recovered - still 100% timeouts two and a half minutes after the agent had
+#: exited. 372 of that run's 465 probes (80%) never reached the wire, the
+#: ones carrying the proof for a real traversal among them. The run finished
+#: clean and read exactly like an application with nothing wrong with it.
+#:
+#: The numbers are set from measurement, not guessed. Worst rolling-50
+#: no-response share over six applications scanned by the same engine in the
+#: same pass: 90% for the strangled one, then 12%, 10%, 4%, 4%, 0%. So 80%
+#: sits a factor of 6.7 above the noisiest healthy run observed.
+#: Consecutive failures were tried first and discriminate far worse (19
+#: against 3): a dying host still answers the occasional request, so the
+#: signal is a RATE, not a streak.
+UNRESPONSIVE_WINDOW = 50
+UNRESPONSIVE_SHARE = 0.8
+
+#: Consecutive no-response probes to ONE endpoint before the agent stops
+#: sending to it. The breaker above is run-level and ENDS the engagement;
+#: this one retires a single path and lets the scan carry on.
+#:
+#: Measured over 1,046,781 probes from past runs: 0.92% come back with no
+#: response at all, which is low enough to go unnoticed - but it is
+#: concentrated, not spread. On the worst targets it reaches 11%, and 143
+#: probe groups lost half or more of at least 20 probes. The extreme cases
+#: are total and reproducible: an endpoint streaming a response that never
+#: ends lost 26 of 26 probes in six separate runs, and one directory lost
+#: 90 of 90 twice. All of it was paid for at the full timeout, every run.
+#:
+#: Five is deliberately well past noise. A single answer of any kind -
+#: including a 500 - resets the streak, so this only ever fires on an
+#: endpoint that is answering NOTHING, repeatedly, right now.
+ENDPOINT_BREAKER_STREAK = 5
+
+#: While an endpoint is retired, let one probe in this many through to
+#: re-test it. Without this the breaker is a LATCH, and the target it most
+#: has to be safe on is the one that stalls under load - there, a blip
+#: would permanently retire endpoint after endpoint, and a scan that has
+#: stopped asking can only lose findings. The cost of being wrong in this
+#: direction is one timeout in ten rather than ten in ten.
+ENDPOINT_BREAKER_RETRY_EVERY = 10
+
+
+class EndpointBreaker:
+    """Stop paying full price for one endpoint that never answers.
+
+    The only breaker before this was run-level and its action was to end the
+    engagement, so one pathological endpoint on an otherwise healthy target
+    tripped nothing and was re-probed at full price for the life of the run.
+    Enough of them ended the whole scan, which is how a target gets killed
+    and then scored as if it had been clean.
+
+    Keyed on host plus path, not on the full URL: the failures this exists
+    for are properties of the endpoint, and a parameter-mining group sends
+    its 26 probes to one path under 26 different query strings. Keying on the
+    URL would give each of them its own fresh streak and the breaker would
+    never arm.
+
+    A skipped probe is reported, never silently dropped - the engine still
+    gets one result per directive (it refuses an observation that is missing
+    one), carrying a named `endpoint-breaker` error, so the group says "we
+    stopped asking" instead of producing no evidence and reading as clean.
+    """
+
+    def __init__(self, streak: int = ENDPOINT_BREAKER_STREAK,
+                 retry_every: int = ENDPOINT_BREAKER_RETRY_EVERY) -> None:
+        self.streak = streak
+        self.retry_every = retry_every
+        self._dead: dict[str, int] = {}
+        self._since_retry: dict[str, int] = {}
+        self.skipped: dict[str, int] = {}
+
+    @staticmethod
+    def key(directive: Any) -> Optional[str]:
+        url = str(getattr(directive, "url", None) or "")
+        if not url:
+            return None                     # a click/selector step has no endpoint
+        parts = urlsplit(url)
+        if not parts.netloc:
+            return None
+        return "%s%s" % (parts.netloc, parts.path or "/")
+
+    def tripped(self, directive: Any) -> Optional[str]:
+        """The endpoint key if this directive must NOT be sent, else None.
+
+        Retiring an endpoint for the rest of the run would be a latch, and a
+        latch is the wrong shape here: a target that stalls under load (the
+        one this most has to be safe on) would have endpoint after endpoint
+        permanently retired by a blip, and a scan that stops asking can only
+        lose findings. So every `retry_every`-th probe is let through to
+        re-test. One answer of any kind disarms the endpoint completely; the
+        probe's own verdict decides, not a timer.
+
+        Not a pure predicate - asking advances the retry counter, because
+        "how many have I turned away since the last look" is exactly the
+        thing being counted.
+        """
+        key = self.key(directive)
+        if key is None or self._dead.get(key, 0) < self.streak:
+            return None
+        self._since_retry[key] = self._since_retry.get(key, 0) + 1
+        if self._since_retry[key] >= self.retry_every:
+            self._since_retry[key] = 0
+            return None
+        return key
+
+    def record(self, directive: Any, probe_ok: Optional[bool]) -> None:
+        """Feed one transport verdict back in.
+
+        `None` means the step carried no probe (a navigate, a click, or a
+        probe this breaker itself skipped) - not evidence either way, and
+        deliberately neither arms nor disarms anything. Same rule as
+        `_unresponsive_share`.
+        """
+        if probe_ok is None:
+            return
+        key = self.key(directive)
+        if key is None:
+            return
+        if probe_ok:
+            self._dead.pop(key, None)
+            self._since_retry.pop(key, None)
+        else:
+            self._dead[key] = self._dead.get(key, 0) + 1
+
+    def skip(self, directive: Any, key: str) -> Outcome:
+        """The result for a probe this breaker refused to send."""
+        self.skipped[key] = self.skipped.get(key, 0) + 1
+        reason = ("endpoint-breaker: %d consecutive probes to %s got no "
+                  "response at all, so this one was not sent"
+                  % (self._dead.get(key, 0), key))
+        return Outcome(
+            action_result=ActionResult(
+                # Required: the engine refuses (409) an observation carrying
+                # no result for a directive still outstanding.
+                directive_id=getattr(directive, "id", None),
+                ok=False, kind=getattr(directive, "kind", "probe_http"),
+                error=reason,
+                detail={"endpoint_breaker": key,
+                        "consecutive_no_response": self._dead.get(key, 0)}),
+            load_error=reason, capture_state=False)
+
 #: Hard wall-clock backstop: the process exits (code `ci.EXIT_WALL_CLOCK`) at
 #: `--max-seconds` + this, whatever the main thread is doing. Derived: the
 #: engine gets its grace (30s) and a step already in flight may legitimately
@@ -696,7 +846,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     # evidence), so it is chmod-ed explicitly: `mode=` on makedirs is umask-
     # filtered and a no-op for a directory that already exists.
     try:
-        os.chmod(out, 0o700)
+        if not os.stat(out).st_mode & 0o1000:     # never a shared dir like /tmp
+            os.chmod(out, 0o700)
     except OSError:
         pass
     logging.basicConfig(
@@ -998,6 +1149,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     session: Optional[BrowserSession] = None
     browser_sandboxed: Optional[bool] = None
     trace: list[dict] = []
+    breaker = EndpointBreaker()
     # Started lazily on the first batch response (`len(resp.directives) > 1`):
     # a run that never receives a batch never creates this - no extra thread,
     # no extra Playwright driver.
@@ -1194,6 +1346,32 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 log.error("%s - ending the engagement", stop_reason)
                 _say(quiet, "stop: %s" % stop_reason)
                 break
+            # The target has stopped answering. Same place and the same
+            # argument as the breaker above: both transports return through
+            # this point, so one check covers them.
+            #
+            # A scan CAN knock a single-worker application over, and once it
+            # is over there is nothing left to measure - continuing spends
+            # the rest of the budget firing into a wall and, worse, finishes
+            # with a report that reads exactly like a clean target. The
+            # measured run spent twenty-four minutes and 372 of its 465
+            # probes that way, the proof for a real traversal among them,
+            # and nothing in the headline said so.
+            #
+            # Stopping does not recover that run - the measured target never
+            # came back, not once in the two and a half minutes after the
+            # agent exited - but it ends the engagement with a NAMED reason
+            # the report carries, instead of silence that scores like clean.
+            dead, weighed = _unresponsive_share(trace)
+            if (weighed >= UNRESPONSIVE_WINDOW
+                    and dead >= weighed * UNRESPONSIVE_SHARE):
+                stop_reason = ("target stopped responding: %d of the last %d "
+                               "probes got no response at all (timeout, reset "
+                               "or refused connection); coverage incomplete"
+                               % (dead, weighed))
+                log.error("%s - ending the engagement", stop_reason)
+                _say(quiet, "stop: %s" % stop_reason)
+                break
             try:
                 if inflight is not None and (obs is not None or not held):
                     held.extend(_pipe_split(inflight.result()))
@@ -1299,7 +1477,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                         async_worker.start()
                     obs = _run_probe_batch(
                         session, directives, guard, run.capture, policy,
-                        async_worker, progress, steps, quiet, artifacts, trace)
+                        async_worker, progress, steps, quiet, artifacts, trace,
+                        breaker)
                 if progress.auth_state and progress.auth_state != last_auth_state:
                     last_auth_state = progress.auth_state
                     _say(quiet, f"       session: {last_auth_state}")
@@ -1320,7 +1499,19 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 last_auth_state = progress.auth_state
                 _say(quiet, f"       session: {last_auth_state}")
 
-            if isolated:
+            breaker_key = breaker.tripped(directive)
+            if breaker_key is not None:
+                # Not sent. The full-price alternative is one more timeout on
+                # an endpoint that has answered nothing five times running.
+                outcome = breaker.skip(directive, breaker_key)
+                state = None
+                network = []
+                console = []
+                log.info("endpoint-breaker: skipping %s %s",
+                         directive.kind, directive.url)
+                _say(quiet, "       skipped: %s has answered nothing %d times"
+                            % (breaker_key, ENDPOINT_BREAKER_STREAK))
+            elif isolated:
                 payload = handle.run_directive(
                     directive.model_dump(mode="json"), seq=steps)
                 if payload is WEDGED:
@@ -1407,7 +1598,17 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                                   if probe else None),
                 "url": (state.url if state else
                         (probe.url if probe else None)),
+                # The TRANSPORT verdict, which `ok` above is not: a probe
+                # that timed out closes with `action_result.ok=True` and
+                # `detail.probe="failed"`, so nothing in this entry used to
+                # distinguish "the target answered 500" from "the target
+                # did not answer". `_unresponsive_share` reads it, and so
+                # does anyone reading a trace to find out why a run went
+                # quiet.
+                "probe_ok": (bool(probe.ok) if probe is not None else None),
             })
+            breaker.record(directive,
+                           bool(probe.ok) if probe is not None else None)
             if not outcome.action_result.ok:
                 log.info("directive %s failed: %s", directive.kind,
                          outcome.action_result.error)
@@ -1788,12 +1989,28 @@ def post_completion_webhook(url: str, payload: dict[str, Any],
         _say(quiet, f"webhook   : delivery failed - {exc}")
 
 
+def _unresponsive_share(trace: list[dict],
+                        window: int = UNRESPONSIVE_WINDOW) -> tuple[int, int]:
+    """(no-response count, weighed count) over the last `window` probes.
+
+    Only entries that actually carried a probe are weighed - a `click` or a
+    `navigate` has no transport verdict to give - so a browser-heavy stretch
+    neither arms nor disarms the breaker, it is simply not evidence either
+    way. Entries written before this field existed carry `None` and are
+    skipped for the same reason.
+    """
+    weighed = [entry.get("probe_ok") for entry in reversed(trace)
+               if entry.get("probe_ok") is not None][:window]
+    return sum(1 for ok in weighed if not ok), len(weighed)
+
+
 def _run_probe_batch(session: BrowserSession, directives: list[Any],
                      guard: ScopeGuard, capture: Any,
                      policy: LocalExecutionPolicy,
                      async_worker: AsyncProbeWorker, progress: Any,
                      seq: int, quiet: bool, artifacts: list[str],
-                     trace: list[dict]) -> Observation:
+                     trace: list[dict],
+                     breaker: Optional[EndpointBreaker] = None) -> Observation:
     """The batch counterpart of the main loop's single-directive body -
     dispatches `directives` concurrently via `execute_batch`, appends one
     trace entry per item, and returns one `Observation` carrying every item's
@@ -1804,10 +2021,42 @@ def _run_probe_batch(session: BrowserSession, directives: list[Any],
     `navigate`/`click`/anything state-capturing, so this never calls
     `observe_state()` and always posts `state=None`.
     """
-    _say(quiet, f"[{seq:03d}] batch of {len(directives)} probe_http "
-                f"directives dispatched concurrently")
-    outcomes = execute_batch(session, directives, guard, capture, policy,
-                             async_worker, BATCH_TIMEOUT_S)
+    # A batch is where a strangled endpoint costs the most: eight probes to
+    # one dead path, every one of them waiting out the full timeout. Tripped
+    # directives are answered locally and never reach `execute_batch`, while
+    # the batch keeps its shape - one result per directive, in order, because
+    # the engine refuses an observation that is missing any of them.
+    live: list[tuple[int, Any]] = []
+    by_index: dict[int, Outcome] = {}
+    for index, directive in enumerate(directives):
+        key = breaker.tripped(directive) if breaker is not None else None
+        if key is None:
+            live.append((index, directive))
+        else:
+            by_index[index] = breaker.skip(directive, key)
+    _say(quiet, f"[{seq:03d}] batch of {len(live)} probe_http "
+                f"directives dispatched concurrently"
+                + (f" ({len(by_index)} skipped by the endpoint breaker)"
+                   if by_index else ""))
+    if live:
+        for (index, _), outcome in zip(
+                live, execute_batch(session, [d for _, d in live], guard,
+                                    capture, policy, async_worker,
+                                    BATCH_TIMEOUT_S)):
+            by_index[index] = outcome
+    outcomes = []
+    for index, directive in enumerate(directives):
+        outcome = by_index.get(index)
+        if outcome is None:
+            # `execute_batch` handed back fewer results than directives. The
+            # zip above would simply drop the tail, and an observation that
+            # is missing a result for an outstanding directive is a 409 -
+            # so account for it instead of shortening the list.
+            outcome = Outcome(action_result=ActionResult(
+                directive_id=getattr(directive, "id", None), ok=False,
+                kind=getattr(directive, "kind", "probe_http"),
+                error="batch returned no result for this directive"))
+        outcomes.append(outcome)
     network = session.drain_network()
     console = session.drain_console()
     batch_items: list[BatchedResult] = []
@@ -1821,7 +2070,15 @@ def _run_probe_batch(session: BrowserSession, directives: list[Any],
             "error": outcome.action_result.error,
             "status": outcome.probe.status if outcome.probe else None,
             "url": outcome.probe.url if outcome.probe else directive.url,
+            # See the singular path's entry: the transport verdict, which
+            # `ok` is not. A batch is where a strangled host shows up first,
+            # eight dead probes at a time.
+            "probe_ok": (bool(outcome.probe.ok)
+                         if outcome.probe is not None else None),
         })
+        if breaker is not None:
+            breaker.record(directive, bool(outcome.probe.ok)
+                           if outcome.probe is not None else None)
         if not outcome.action_result.ok:
             log.info("directive %s failed: %s", directive.kind,
                      outcome.action_result.error)

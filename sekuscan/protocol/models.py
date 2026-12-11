@@ -17,7 +17,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 PROTOCOL_VERSION = "0.1"
-AGENT_VERSION = "0.2.15"
+AGENT_VERSION = "0.2.16"
 ENGINE_VERSION = "0.1.0"
 
 DirectiveKind = Literal[
@@ -34,6 +34,20 @@ DirectiveKind = Literal[
     "wait",
     "stop",
 ]
+
+
+#: The risk level each declared side effect requires, in ONE place.
+#:
+#: `checks.base.CheckContext.may()` answers from this, `_validate_effect()`
+#: enforces from it and the agent's `_authorize_locally` refuses from it, so
+#: "may I?" and "you may not" can never disagree - they did, and the
+#: disagreement was reachable (see `may`'s docstring).
+#:
+#: read         cannot change server state, WHATEVER the HTTP method: a
+#:              GraphQL `query` over POST, a JSON lookup, a search form
+#: write        creates or updates data the application itself would create
+#: destructive  deletes, overwrites, or is otherwise irreversible
+EFFECT_MIN_RISK = {"read": 1, "write": 2, "destructive": 3}
 
 
 # --------------------------------------------------------------------------

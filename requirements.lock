@@ -1,4 +1,4 @@
-# Exact dependency versions release 0.2.15 was built and tested with: pip install -c requirements.lock ...
+# Exact dependency versions release 0.2.16 was built and tested with: pip install -c requirements.lock ...
 annotated-types==0.8.0
 anyio==4.16.0
 certifi==2026.11.20
@@ -9,12 +9,12 @@ greenlet==3.5.6
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.29.0
-idna==3.20
-playwright==1.65.2
+idna==3.22
+playwright==1.66.0
 pycparser==3.11
 pydantic==2.14.4
 pydantic_core==2.50.5
-pyspnego==0.12.4
+pyspnego==0.13.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 websocket-client==1.9.2

@@ -42,7 +42,6 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 import logging
 import threading
 import time
-from urllib.parse import urlparse
 
 from . import pacing, transient
 from typing import Any, Callable, Optional

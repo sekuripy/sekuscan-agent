@@ -31,7 +31,7 @@ from .interaction import registry_script
 from .settle import INFLIGHT_SCRIPT
 from .taint import taint_script
 from . import redaction
-from .redaction import REDACTED, redact_headers, redact_text
+from .redaction import REDACTED, _OPERATOR_HEADERS, redact_headers, redact_text
 
 log = logging.getLogger("sekuscan.agent.browser")
 
@@ -1906,6 +1906,31 @@ class BrowserSession:
                              "safety_incident": False},
                             count_safety_incident=False)
 
+    def record_offscope_landing(self, url: str, kind: str) -> None:
+        """The browser LANDED off-scope. This is what arms the breaker.
+
+        The counterpart to `record_scope_refusal`, and the opposite case: a
+        refusal is the guard working, while this is the guard having been
+        bypassed - a POST that was not pre-flighted, a `window.location`, a
+        `target=_blank`. The request already happened, so it is a real
+        egress incident and the one event `max_safety_incidents` exists to
+        count.
+
+        It is a method here rather than an `egress.append` at the call site
+        because that is what the breaker was: `execute.py` appended to the
+        list directly and never touched the counter, while every other
+        caller passed `count_safety_incident=False` for good reasons of its
+        own. `safety_incidents` could therefore never leave zero and
+        `coverage.SAFETY_ABORTED` was unreachable - a containment control
+        that read as configured and did nothing. Same shape as the
+        allocation-skip ledger: a copy of a shared function's body at one
+        call site, drifting away from it.
+        """
+        self._record_egress({"url": (url or "")[:400], "type": "document",
+                             "method": "GET", "blocked": True,
+                             "safety_incident": True, "landed_after": kind},
+                            count_safety_incident=True)
+
     def drain_egress(self) -> list[dict[str, Any]]:
         """Out-of-scope requests seen so far; mirrors `drain_console`.
 
@@ -2086,8 +2111,16 @@ def _pick_request_headers(headers: dict[str, str]) -> dict[str, str]:
                 and not any(token in low for token in
                            ("auth", "token", "secret", "key",
                             "password", "credential"))):
-            out[k] = REDACTED
+            # A plain number or UUID the page's own script set (`X-UserId:
+            # 10032`) is a record reference, not a credential, and the
+            # engine needs it to ask about the record next door. The
+            # operator's own headers stay redacted whatever they hold.
+            out[k] = (v if low not in _OPERATOR_HEADERS and _ID_VALUE.match(v or "")
+                      else REDACTED)
     return out
+
+
+_ID_VALUE = re.compile(r"^(?:\d{1,18}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", re.I)
 
 
 def _request_body(request: Any, limit: int) -> tuple[Optional[str], Optional[int], bool]:

@@ -304,7 +304,10 @@ COLLECT_JS = r"""
 
   const describeInput = (el) => {
     const tag = el.tagName.toLowerCase();
-    const type = tag === "input" ? String(el.type || "text").toLowerCase() : tag;
+    // A <button>'s DOM `type` defaults to "submit"; a named one is sent like
+    // input[type=submit] - a PHP `isset($_POST['submit'])` needs it.
+    const type = tag === "input" ? String(el.type || "text").toLowerCase()
+               : tag === "button" ? String(el.type || "submit").toLowerCase() : tag;
     let options = [];
     if (tag === "select") {
       options = Array.from(el.options).map(o => o.value);
@@ -327,7 +330,7 @@ COLLECT_JS = r"""
   const formNodes = queryAll("form");
   const forms = (limits.max_forms == null ? formNodes : formNodes.slice(0, limits.max_forms))
     .map(form => {
-      const inputs = Array.from(form.querySelectorAll("input,select,textarea"))
+      const inputs = Array.from(form.querySelectorAll("input,select,textarea,button[name]"))
         .map(describeInput);
       const submit = form.querySelector(
         "button[type=submit],input[type=submit],button:not([type]),button[type=button]");

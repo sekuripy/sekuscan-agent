@@ -22,6 +22,34 @@ from sekuscan.agent.execute import (LocalExecutionPolicy, _authorize_locally,
 from sekuscan.protocol.models import Directive, effective_risk
 
 
+class TestTheDeclaredEffectNeedsItsRisk(unittest.TestCase):
+    """The effect the engine declares was only read to waive a non-GET at
+    risk 1. A destructive directive went out at risk 2, and as a GET or a
+    WebSocket message at risk 1."""
+
+    def _refused(self, kind, method, effect, risk):
+        d = Directive(id="d", kind=kind, url="http://t/x", method=method, effect=effect)
+        return _authorize_locally(d, LocalExecutionPolicy(risk=risk)) is not None
+
+    def test_the_rows_the_review_measured(self):
+        for kind, method, effect, risk in (
+                ("probe_http", "DELETE", "destructive", 2),
+                ("probe_http", "PUT", "destructive", 2),
+                ("probe_ws", "GET", "destructive", 1),
+                ("probe_http", "GET", "destructive", 1),
+                ("probe_http", "GET", "write", 1),
+                ("probe_ws", "GET", "write", 1),
+                ("probe_http", "GET", "nonsense", 2)):
+            self.assertTrue(self._refused(kind, method, effect, risk),
+                            (kind, method, effect, risk))
+
+    def test_the_risk_that_authorizes_it_still_sends_it(self):
+        self.assertFalse(self._refused("probe_http", "DELETE", "destructive", 3))
+        self.assertFalse(self._refused("probe_ws", "GET", "write", 2))
+        self.assertFalse(self._refused("probe_http", "POST", "read", 1))
+        self.assertFalse(self._refused("probe_ws", "GET", "read", 1))
+
+
 class TestAuthorizeLocally(unittest.TestCase):
 
     def test_upload_is_a_write_not_a_destruction(self):
@@ -30,7 +58,7 @@ class TestAuthorizeLocally(unittest.TestCase):
         An upload the application ACCEPTS is a write - level 2. Only the
         cleanup that deletes it afterwards is destructive, and that has its
         own explicit flag (see the next test, which is unchanged). The real
-        switch is still the `upload_probes` feature flag, off by default.
+        switch is still the `upload_probes` feature flag, off below risk 2.
         """
         directive = Directive(id="d", kind="upload_file", url="http://t/upload")
         self.assertIsNotNone(_authorize_locally(
@@ -115,15 +143,16 @@ class TestAuthorizeLocally(unittest.TestCase):
         self.assertIsNone(_authorize_locally(
             directive, LocalExecutionPolicy(risk=1)))
 
-    def test_a_declared_write_or_destructive_effect_over_post_still_requires_risk_2(self):
-        for effect in ("write", "destructive"):
+    def test_a_declared_write_or_destructive_effect_over_post_needs_its_risk(self):
+        """This allowed destructive at risk 2. The engine's table says 3."""
+        for effect, needs in (("write", 2), ("destructive", 3)):
             directive = Directive(id="d", kind="probe_http", url="http://t/x",
                                   method="POST", effect=effect)
             self.assertIsNotNone(_authorize_locally(
-                directive, LocalExecutionPolicy(risk=1)),
-                "effect=%r must still be gated at risk 1" % effect)
+                directive, LocalExecutionPolicy(risk=needs - 1)),
+                "effect=%r must still be gated below risk %d" % (effect, needs))
             self.assertIsNone(_authorize_locally(
-                directive, LocalExecutionPolicy(risk=2)))
+                directive, LocalExecutionPolicy(risk=needs)))
 
     def test_navigation_and_other_kinds_are_never_gated_by_risk(self):
         for kind in ("navigate", "click", "set_cookie", "screenshot", "wait"):

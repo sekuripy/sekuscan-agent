@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.16
+
+- The agent now checks the effect the engine declares for every HTTP and
+  WebSocket probe against your `--risk` level. A probe declared as a write
+  needs risk 2 and a destructive one needs risk 3. An unknown effect is
+  treated as destructive. Before this, a destructive probe was sent at
+  risk 2, and at risk 1 when it was a GET or a WebSocket message. A healthy
+  engine never sends these, so normal scans do not change.
+- One URL that never answers no longer costs a timeout for every probe. The
+  agent stops probing that path after repeated failures and tries it again
+  now and then.
+- A probe that gets no response now slows the agent down, the same way a
+  429 does. When 40 of the last 50 probes get no response, the scan stops
+  and says the target stopped answering. Before this, a scan could knock a
+  small application over and report it as clean.
+- `--max-safety-incidents` now counts the browser landing outside the
+  scope. It never counted anything before.
+- A named `<button>` in a form is now submitted with the form, and a quoted
+  cookie value is sent back quoted.
+
 ## 0.2.15
 
 - `sekuscan-agent selftest` checks that an install can scan: the engine

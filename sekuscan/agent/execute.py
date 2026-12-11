@@ -26,7 +26,7 @@ from typing import Any, Optional
 from urllib.parse import quote, urldefrag, urljoin, urlparse
 
 from ..protocol.models import (ActionResult, CAPTURE_PLACEHOLDER, COOKIE_NAME_RE, CaptureRules,
-                               Directive, ProbeResponse, is_preserve, secret_name)
+                               Directive, EFFECT_MIN_RISK, ProbeResponse, is_preserve, secret_name)
 from ..protocol import grpcweb
 from . import relay as relaymod
 from . import settle
@@ -351,6 +351,17 @@ def _authorize_locally(directive: "Directive",
             return "form mutation (extra fields or a method override) " \
                    "requires risk >= 2 or --allow-destructive"
 
+    if directive.kind in ("probe_http", "probe_ws"):
+        # The effect the engine declares needs the risk the engine's own
+        # table gives it. An unknown word fails closed. This is the check
+        # that keeps a buggy or compromised engine from sending a request
+        # it calls destructive at risk 2, or as a GET or a WebSocket
+        # message at risk 1.
+        effect = getattr(directive, "effect", "read") or "read"
+        if EFFECT_MIN_RISK.get(effect, 3) > policy.risk:
+            return "a %s-effect probe requires risk >= %d" % (
+                effect, EFFECT_MIN_RISK.get(effect, 3))
+
     if directive.kind == "probe_http":
         # A non-GET request the engine declares effect="read" (a GraphQL
         # query, a JSON search body - a request that changes no server state
@@ -529,10 +540,7 @@ def _contain_offscope_navigation(session: BrowserSession, guard: ScopeGuard,
         return
     if guard.check(landed).allowed:
         return
-    if len(session.egress) < 200:
-        session.egress.append({"url": landed[:400], "type": "document",
-                               "method": "GET", "blocked": True,
-                               "landed_after": kind})
+    session.record_offscope_landing(landed, kind)
     log.warning("out-of-scope landing after %s: %s", kind, landed[:200])
     outcome.action_result.ok = False
     outcome.action_result.error = (
@@ -1729,7 +1737,14 @@ def _cookie_wire_value(value: str) -> str:
     raw (space, `"`, `,`, `\\`, control, non-ASCII)."""
     if all(0x20 < ord(c) < 0x7f and c not in '",\\' for c in value):
         return value
+    if _QUOTED_COOKIE.fullmatch(value):
+        return value      # a quoted value the application issued itself
     return quote(value, safe="")
+
+
+#: RFC 6265's `DQUOTE *cookie-octet DQUOTE`, plus the space Python frameworks
+#: put inside (`set_cookie(value="Bearer <id>")` -> `"Bearer <id>"`).
+_QUOTED_COOKIE = re.compile(r'"[\x20\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*"')
 
 
 def _cookie_override_header(session: BrowserSession, directive: Directive) -> str:
@@ -1849,17 +1864,33 @@ def _retry_after_seconds(headers: dict[str, str],
 
 
 def _rate_limit_pause(host: str, status: Optional[int],
-                      headers: dict[str, str], url: str = "") -> float:
+                      headers: dict[str, str], url: str = "",
+                      unanswered: bool = False) -> float:
     """How long to wait before the next request to this host.
 
     A 503 alone is not rate limiting - it is also an ordinary outage - so it
     only counts when the server actually asked us to come back later.
+
+    `unanswered` is the transport's own verdict: the probe got NO response at
+    all - a timeout, a reset, a refused connection. That is a STRONGER
+    slow-down signal than a 429, not a weaker one, because the host has
+    stopped answering rather than declining to. `pacing`'s own first
+    paragraph names this case ("many production targets never answer 429;
+    they just slow down or drop connections") and nothing used to act on it:
+    both transport-failure paths returned before this call, so the next batch
+    went out at full width into a host that was already down. Measured: a
+    single-worker application stopped answering 15 page loads in, 241 probes
+    were never sent, and the proof the scan existed to find was among them.
+
+    A `status` of None on its own is NOT that verdict - a capture refusal or
+    a directive we rejected ourselves also has no status - so the caller has
+    to say so.
     """
-    if status not in _RATE_LIMIT_STATUSES:
+    if not unanswered and status not in _RATE_LIMIT_STATUSES:
         _rate_limit_streak.pop(host, None)
         return 0.0
     asked = _retry_after_seconds(headers)
-    if status == 503 and asked is None:
+    if not unanswered and status == 503 and asked is None:
         return 0.0
     streak = _rate_limit_streak.get(host, 0) + 1
     _rate_limit_streak[host] = streak
@@ -1880,6 +1911,22 @@ def _rate_limit_pause(host: str, status: Optional[int],
     shift = min(streak - 1, _MAX_BACKOFF_SHIFT)
     return min(_RATE_LIMIT_BASE_SLEEP_S * (2 ** shift),
                _RATE_LIMIT_MAX_SLEEP_S)
+
+
+def _pause_after_no_answer(url: str) -> None:
+    """Slow down because the target stopped answering. Both transports.
+
+    ponytail: every early return that builds a failed `ProbeResponse` reaches
+    here, including the few that are our OWN refusal rather than the target's
+    silence (an unusable auth profile, a directive we rejected). Those cost
+    one 0.5 s pause that the next answered probe clears, which is cheaper
+    than the discrimination would be - split it if a profile ever shows a
+    scan waiting on our own refusals.
+    """
+    pause = _rate_limit_pause(_host_of(url), None, {}, url=url,
+                              unanswered=True)
+    if pause > 0:
+        time.sleep(pause)
 
 
 def _probe_http(session: BrowserSession, directive: Directive,
@@ -2036,6 +2083,9 @@ def _probe_http(session: BrowserSession, directive: Directive,
         probe = ProbeResponse(url=directive.url or "", ok=False,
                               error=f"{type(exc).__name__}: {exc}"[:300],
                               elapsed_ms=round((time.monotonic() - started) * 1000, 3))
+        # After `elapsed_ms` is taken, for the same reason the answered path
+        # takes its reading before the pause: our own wait is not latency.
+        _pause_after_no_answer(directive.url or "")
         return Outcome(action_result=ActionResult(ok=True, detail={"probe": "failed"}),
                        probe=probe, capture_state=False)
 
@@ -2182,6 +2232,9 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
         probe = ProbeResponse(url=raw.get("url") or spec["url"], ok=False,
                               error=raw.get("error") or "probe failed",
                               elapsed_ms=raw.get("elapsed_ms") or 0)
+        # A batch is where a strangled host shows up first, eight dead
+        # probes at a time - so this is the call site that matters most.
+        _pause_after_no_answer(raw.get("url") or spec["url"])
         return Outcome(
             action_result=ActionResult(ok=True, detail={"probe": "failed"},
                                        elapsed_ms=raw.get("elapsed_ms") or 0),
