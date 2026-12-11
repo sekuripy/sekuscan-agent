@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.17
+
+- If the engine sends something this agent cannot read, the scan stops with
+  a message to upgrade the agent, still writes the report, and exits with
+  code 3. Before this it could exit 0, so a CI job stayed green.
+- When a login set with `--login-body` or `--login-fields` fails, the agent
+  now tells the engine. The report then says the login failed, and the run
+  counts as incomplete, so `--require-complete` fails the job. Before this,
+  the scan ran anonymously and the report could read complete.
+
 ## 0.2.16
 
 - The agent now checks the effect the engine declares for every HTTP and

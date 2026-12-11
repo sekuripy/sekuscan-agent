@@ -9,6 +9,7 @@ import time
 from typing import Any, Optional
 
 import httpx
+from pydantic import BaseModel, ValidationError
 
 from .redaction import scrub_secrets
 from ..protocol.models import (
@@ -55,6 +56,30 @@ _UNSET = _Unset()
 
 class EngineError(RuntimeError):
     pass
+
+
+class EngineTooNew(EngineError):
+    """The engine answered with something this agent's protocol does not
+    describe: a field it does not know, or a directive kind it cannot run.
+
+    Not ignored on purpose. An unknown field may be a restriction (a scope
+    rule, a credential exemption) that an agent dropping it would break. So
+    the run stops with this named reason, the report is still written, and
+    the agent exits 3 instead of 0.
+    """
+
+
+def _parse(model: type[BaseModel], data: dict[str, Any], what: str) -> Any:
+    try:
+        return model(**data)
+    except ValidationError as exc:
+        first = (exc.errors() or [{}])[0]
+        # loc and type only: the input itself can carry a directive's values
+        where = ".".join(str(part) for part in first.get("loc", ()))
+        raise EngineTooNew(
+            f"the engine's {what} answer does not fit agent {AGENT_VERSION} "
+            f"({first.get('type')} at {where or '?'}). Upgrade the agent: "
+            "https://github.com/sekuripy/sekuscan-agent/releases") from exc
 
 
 class EngineUnreachable(EngineError):
@@ -175,7 +200,7 @@ class EngineClient:
     def create_run(self, req: RunCreateRequest) -> RunCreateResponse:
         data = self._post("/v1/runs", req.model_dump(),
                           headers={"X-API-Key": self.api_key})
-        out = RunCreateResponse(**data)
+        out = _parse(RunCreateResponse, data, "run")
         self.run_id, self.run_token = out.run_id, out.run_token
         return out
 
@@ -187,7 +212,7 @@ class EngineClient:
                           headers=self._run_headers())
         if mail:
             self.mail_relay.delivered(len(mail))   # only now: a failed post resends it
-        return StepResponse(**data)
+        return _parse(StepResponse, data, "step")
 
     def complete(self, reason: str = "agent-finished",
                  artifacts: Optional[list[str]] = None) -> CompleteResponse:
@@ -202,7 +227,7 @@ class EngineClient:
             status, data = self._post_status(
                 f"/v1/runs/{self.run_id}/complete", body, headers)
             if status != 202:
-                return CompleteResponse(**data)
+                return _parse(CompleteResponse, data, "complete")
             time.sleep(COMPLETE_POLL_S)
 
     def stop_run(self, run_id: str, reason: str = "") -> StopResponse:
@@ -216,7 +241,7 @@ class EngineClient:
         data = self._post(f"/v1/runs/{run_id}/stop",
                           StopRequest(reason=reason).model_dump(),
                           headers={"X-API-Key": self.api_key})
-        return StopResponse(**data)
+        return _parse(StopResponse, data, "stop")
 
     def fetch_text(self, path: str) -> str:
         """Fetch a report file.

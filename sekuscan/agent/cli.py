@@ -53,7 +53,7 @@ from ..protocol.models import (
 )
 from . import ci
 from . import relay as relaymod
-from .api import (READ_CEILING_S, EngineClient, EngineError, trust_context,
+from .api import (READ_CEILING_S, EngineClient, EngineError, EngineTooNew, trust_context,
                    EngineUnreachable)
 from .async_probe import AsyncProbeWorker
 from .browser import DEFAULT_USER_AGENT, BrowserSession, launch_browser
@@ -1072,6 +1072,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     last_auth_state: Optional[str] = None
     artifacts: list[str] = []
     stop_reason = "agent-finished"
+    # Set when the engine answered with a protocol this agent cannot read:
+    # the run still completes and reports, then exits 3, never 0.
+    too_new = False
     extra_headers = ci.parse_pairs(auth.headers, separator=":")
     if auth.bearer:
         extra_headers["Authorization"] = f"Bearer {auth.bearer}"
@@ -1306,7 +1309,11 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         pre_login_state = pre_login_states[0] if pre_login_states else None
         obs = Observation(seq=0, phase_hint="bootstrap",
                           state=pre_login_state,
-                          pre_auth=pre_login_state is not None)
+                          pre_auth=pre_login_state is not None,
+                          # The engine marks the run anonymous, and the
+                          # report can no longer read complete.
+                          agent_notes=(["login-failed: %s" % str(login_failed)[:200]]
+                                       if login_failed else []))
         # The engine owns action accounting. A local ceiling is only an
         # overrun guard: after executing action N the agent must still POST
         # action N's observation so the engine can absorb its results and
@@ -1403,6 +1410,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             except EngineError as exc:
                 print(f"error: step failed: {exc}", file=sys.stderr)
                 stop_reason = f"step-failed: {exc}"[:200]
+                too_new = isinstance(exc, EngineTooNew)
                 break
 
             directive = resp.directive
@@ -1804,6 +1812,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             "coverage_complete", True):
         print("gate      : coverage incomplete and --require-complete was set")
         code = max(code, 4)
+    if too_new:
+        print("gate      : the engine is newer than this agent; upgrade it")
+        code = max(code, ci.EXIT_ERROR)
     if fail_on not in ("", "none"):
         print(f"gate      : {note}")
         for finding in offenders[:10]:
