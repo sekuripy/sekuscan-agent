@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any, Optional
 
@@ -36,6 +37,33 @@ READ_CEILING_S = 600.0
 #: cut mid-request is retried (`cli._call_with_retry`), but a connection that
 #: is never that old is never cut.
 MAX_CONNECTION_AGE_S = 60.0
+
+#: TCP keepalive on the engine connection: probe after 30 s of silence, then
+#: every 10 s, and give up after 6 misses. A connection can die without
+#: anyone saying so - a NAT or conntrack entry drops while the agent is busy
+#: in the browser, and the next request goes into a socket nothing is
+#: listening on. Nothing answers and nothing fails, so the agent waits out
+#: `READ_CEILING_S`. One measured six-hour scan lost TWENTY such ten-minute
+#: blocks - half its wall time - and every retry succeeded at once on a
+#: fresh connection. With these the kernel declares the socket dead in about
+#: 90 s instead.
+_KEEPALIVE_IDLE_S = 30
+_KEEPALIVE_INTERVAL_S = 10
+_KEEPALIVE_PROBES = 6
+
+
+def _keepalive_options() -> list[tuple]:
+    """Socket options, skipping any this platform does not have."""
+    import socket                                               # noqa: PLC0415
+
+    out: list[tuple] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    for name, value in (("TCP_KEEPIDLE", _KEEPALIVE_IDLE_S),
+                        ("TCP_KEEPINTVL", _KEEPALIVE_INTERVAL_S),
+                        ("TCP_KEEPCNT", _KEEPALIVE_PROBES)):
+        option = getattr(socket, name, None)
+        if option is not None:
+            out.append((socket.IPPROTO_TCP, option, value))
+    return out
 #: Answers that mean "the engine is briefly not there", not "the engine said
 #: no": a reverse proxy whose backend is restarting or unreachable. They are
 #: retried exactly like a dropped connection.
@@ -131,8 +159,18 @@ class EngineClient:
 
     def _new_client(self) -> httpx.Client:
         self._born = time.monotonic()
+        # A named transport takes httpx off its own proxy handling, so it is
+        # used only when no proxy is in play. Through a proxy the hop that
+        # can die silently is the agent's hop to the proxy, which the proxy
+        # itself is expected to manage.
+        transport = None
+        if not self._proxy and not any(
+                os.environ.get(name) for name in
+                ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
+            transport = httpx.HTTPTransport(
+                verify=self._verify, socket_options=_keepalive_options())
         return httpx.Client(timeout=self._timeout, proxy=self._proxy,
-                            verify=self._verify,
+                            verify=self._verify, transport=transport,
                             headers={"user-agent": f"sekuscan-agent/{AGENT_VERSION}"})
 
     def _fresh(self) -> httpx.Client:

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.20
+
+- A connection to the engine that dies without being closed is now noticed
+  in about 90 seconds instead of ten minutes. A network device can drop a
+  connection while the agent is working in the browser, and the next request
+  then went into a socket nothing was listening on. One long scan spent half
+  its time waiting for those. The agent now asks the operating system to
+  check the connection, and retries as soon as it is found to be dead.
+
 ## 0.2.19
 
 - A header that the page's own script sets on a request is now reported to
