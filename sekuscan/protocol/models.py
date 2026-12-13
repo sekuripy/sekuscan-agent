@@ -17,7 +17,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 PROTOCOL_VERSION = "0.1"
-AGENT_VERSION = "0.2.18"
+AGENT_VERSION = "0.2.19"
 ENGINE_VERSION = "0.1.0"
 
 DirectiveKind = Literal[
@@ -410,6 +410,38 @@ class CookieSpec(BaseModel):
     # this scanner, contain no application data, and are already printed in
     # reports.
     carries_markers: list[str] = Field(default_factory=list)
+
+
+#: Headers a browser sends on its own. Anything else on a request was put
+#: there by the page's script (`xhr.setRequestHeader`, a `fetch` option) or by
+#: the operator, and a header the page chose to send is an input the server
+#: was built to read.
+_BROWSER_HEADERS = frozenset({
+    "accept", "accept-charset", "accept-encoding", "accept-language",
+    "access-control-request-headers", "access-control-request-method",
+    "authorization", "cache-control", "connection", "content-encoding",
+    "content-length", "content-type", "cookie", "date", "dnt", "expect",
+    "forwarded", "from", "host", "keep-alive", "max-forwards", "origin",
+    "pragma", "priority", "purpose", "range", "referer", "save-data", "te",
+    "trailer", "transfer-encoding", "upgrade", "upgrade-insecure-requests",
+    "user-agent", "via", "warning",
+})
+_SECRET_HEADER_HINTS = ("auth", "token", "secret", "key", "password",
+                        "credential")
+
+
+def page_set_header(name: str) -> bool:
+    """Whether a request header was set by the page and is safe to name.
+
+    Used on both sides: the agent keeps such a header's NAME (its value is
+    redacted there), the engine treats the name as an input. One rule, so the
+    agent never drops what the engine would have tested.
+    """
+    low = str(name or "").strip().lower()
+    return (bool(low) and low not in _BROWSER_HEADERS
+            and not low.startswith((":", "sec-", "proxy-", "if-",
+                                    "x-forwarded-"))
+            and not any(hint in low for hint in _SECRET_HEADER_HINTS))
 
 
 class NetworkEvent(BaseModel):

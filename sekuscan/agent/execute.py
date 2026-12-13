@@ -921,8 +921,14 @@ def _fill_submit(session: BrowserSession, directive: Directive,
             # the HTML spec, so it belongs in the fallback tier alongside the explicit
             # ones - just never ahead of them.
             btn = None
+            # `input[type=button]` sits in the last tier with its `<button>`
+            # twin: a form whose only control is one submits NOTHING through
+            # the DOM - its handler is a script, and the request that script
+            # builds is often not the form's declared fields at all (a field
+            # added at submit time is the common shape).
             for selector in ("button[type=submit]", "input[type=submit]",
-                             "button:not([type]), button[type=button]"):
+                             "button:not([type]), button[type=button], "
+                             "input[type=button]"):
                 candidate = form.locator(selector).first
                 if candidate.count() > 0:
                     btn = candidate

@@ -23,7 +23,8 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from ..protocol.models import (AGENT_VERSION, CaptureRules, ConsoleEvent,
-                               NetworkEvent, ScopeRules, StateSnapshot)
+                               NetworkEvent, ScopeRules, StateSnapshot,
+                               page_set_header)
 from ..protocol import grpcweb
 from . import relay as relaymod
 from .bodies import decode_body, is_streaming_body
@@ -2095,7 +2096,7 @@ _DROP_PROBE_HEADERS = {"x-api-key", "x-auth-token", "x-access-token",
 def _pick_request_headers(headers: dict[str, str]) -> dict[str, str]:
     """Which request headers are worth keeping for the report, and how.
 
-    An arbitrary `X-*` header's VALUE may be sensitive even when its NAME has
+    A custom header's VALUE may be sensitive even when its NAME has
     no obvious keyword (auth, token, secret, key, password, credential): the CLI
     supports custom headers as a session handoff (`--header "X-Session:
     abcd1234"`), and a short opaque value is not caught by `redact_headers`'s
@@ -2107,10 +2108,9 @@ def _pick_request_headers(headers: dict[str, str]) -> dict[str, str]:
         low = k.lower()
         if low in _KEEP_REQUEST_HEADERS:
             out[k] = v
-        elif (low.startswith("x-") and low not in _DROP_PROBE_HEADERS
-                and not any(token in low for token in
-                           ("auth", "token", "secret", "key",
-                            "password", "credential"))):
+        elif page_set_header(low) and low not in _DROP_PROBE_HEADERS:
+            # Not only `X-*`: a page that sends `Tenant: 7` or a header named
+            # after its own form built a server that reads it.
             # A plain number or UUID the page's own script set (`X-UserId:
             # 10032`) is a record reference, not a credential, and the
             # engine needs it to ask about the record next door. The

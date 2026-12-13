@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.19
+
+- A header that the page's own script sets on a request is now reported to
+  the engine and tested as an input. Before this only `x-` names were kept,
+  so an application that reads any other header was never reached.
+- A form whose only control is a plain button is now submitted. Before this
+  the agent pressed submit controls only, and such a form was never sent.
+
 ## 0.2.18
 
 - `--speed slow|normal|fast` sets how many test requests a scan may have in
