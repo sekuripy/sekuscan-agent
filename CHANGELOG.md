@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.18
+
+- `--speed slow|normal|fast` sets how many test requests a scan may have in
+  flight: 2, 8 or 16. The default is `fast`. `--concurrency N` sets an exact
+  number from 1 to 64. A scan still starts at 2 and climbs while the target
+  keeps answering.
+- A navigation to the page the browser is already on now loads that page
+  again. Before this it did nothing, and after a form that posts to its own
+  URL the agent could report an input as stored when it was not.
+- A long scan uses less CPU in the agent.
+
 ## 0.2.17
 
 - If the engine sends something this agent cannot read, the scan stops with

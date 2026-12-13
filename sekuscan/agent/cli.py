@@ -18,6 +18,7 @@ send observation -> receive directive -> execute -> observe.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import logging
 import os
@@ -267,6 +268,20 @@ NO_PROGRESS_DEADLINE_S = int(READ_CEILING_S) + ACTION_DEADLINE_S + 120
 #: quietly. The value sits well above what ordinary scans produce, so the
 #: breaker does not trip on normal traffic.
 DEFAULT_MAX_SAFETY_INCIDENTS = 50
+
+#: `--speed`: the most test requests in flight at once. A ceiling the engine
+#: climbs to from 2 and backs away from when the target fails, never a fixed
+#: width. For scale (2026-12): Acunetix defaults to 10 concurrent, ZAP to 2
+#: threads per core per host, Nuclei to 25 templates at 150 requests/s.
+SPEEDS = {"slow": 2, "normal": 8, "fast": 16}
+
+
+def _concurrency(text: str) -> int:
+    import argparse
+    value = int(text)
+    if not 1 <= value <= 64:
+        raise argparse.ArgumentTypeError("must be between 1 and 64")
+    return value
 
 
 def _isolation_enabled() -> bool:
@@ -785,6 +800,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
               max_capture_bytes: Optional[int] = None,
               max_safety_incidents: int = DEFAULT_MAX_SAFETY_INCIDENTS,
               max_rps: float = 0.0,
+              speed: str = "fast", concurrency: Optional[int] = None,
               ca_cert: Optional[str] = None,
               browser: str = "chromium", username: Optional[str] = None,
               password: Optional[str] = None, login_url: Optional[str] = None,
@@ -988,6 +1004,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             risk=risk,
             max_depth=max_depth,
             max_actions=max_steps, max_seconds=max_seconds,
+            concurrency=concurrency or SPEEDS[speed],
             allow_destructive=allow_destructive,
             capture_max_actions=capture_max_actions,
             allow_upload_cleanup=allow_upload_cleanup,
@@ -1065,6 +1082,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     # The operator's agreed per-host request ceiling, honoured by both probe
     # transports. Set before any traffic leaves; 0 disables it entirely.
     pacing.configure(max_rps)
+    _say(quiet, "speed     : %s" % ("%d concurrent" % concurrency if concurrency
+                                    else "%s (up to %d concurrent)" % (speed, SPEEDS[speed])))
     if max_rps and max_rps > 0:
         _say(quiet, f"pacing    : at most {max_rps} request(s)/second per host")
 
@@ -2010,8 +2029,12 @@ def _unresponsive_share(trace: list[dict],
     way. Entries written before this field existed carry `None` and are
     skipped for the same reason.
     """
-    weighed = [entry.get("probe_ok") for entry in reversed(trace)
-               if entry.get("probe_ok") is not None][:window]
+    # Read from the end and stopped at `window`. Asked once per step, and as
+    # a list over the whole trace it was a third of the agent's main loop
+    # 159,000 directives into a hosted run (py-spy).
+    verdicts = (entry.get("probe_ok") for entry in reversed(trace))
+    weighed = list(itertools.islice(
+        (ok for ok in verdicts if ok is not None), window))
     return sum(1 for ok in weighed if not ok), len(weighed)
 
 
@@ -2283,6 +2306,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help=(MAX_SECONDS_HELP))
     g.add_argument("--max-rps", type=float, default=0.0, metavar="N",
                    help=("requests per second per host (default: unlimited)"))
+    g.add_argument("--speed", default="fast", choices=list(SPEEDS),
+                   help=("how many test requests may run at once: "
+                         + ", ".join("%s %d" % kv for kv in SPEEDS.items())
+                         + " (default: fast). The scan starts lower and "
+                           "backs off if the target struggles"))
+    g.add_argument("--concurrency", type=_concurrency, default=None, metavar="N",
+                   help=("exact number of concurrent test requests, 1-64 "
+                         "(overrides --speed)"))
     g.add_argument("--max-actions", type=int, default=None, dest="max_steps",
                    help=adv("stop after this many actions (default: when "
                             "nothing is left to test)"))

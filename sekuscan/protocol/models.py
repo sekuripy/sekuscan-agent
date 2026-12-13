@@ -17,7 +17,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 PROTOCOL_VERSION = "0.1"
-AGENT_VERSION = "0.2.17"
+AGENT_VERSION = "0.2.18"
 ENGINE_VERSION = "0.1.0"
 
 DirectiveKind = Literal[
@@ -218,6 +218,10 @@ class RunCreateRequest(BaseModel):
     # when it passes, the run ends as an operator stop does and the report
     # says why.
     max_seconds: Optional[int] = Field(default=None, ge=1)
+    # Most probes the run may have in flight against the target at once
+    # (`--speed`/`--concurrency`). A ceiling: the run still opens narrower and
+    # backs off when the host fails. Absent means the engine's own default.
+    concurrency: Optional[int] = Field(default=None, ge=1, le=64)
     # Optional observer bound. Omitted means every discovered control on a
     # page is reported; this is not a scan budget.
     capture_max_actions: Optional[int] = Field(default=None, ge=1)

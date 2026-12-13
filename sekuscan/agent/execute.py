@@ -586,10 +586,10 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
             ok=True, detail={"url": session.page.url, "bypass_csp": True}),
             http_status=response.status if response is not None else None)
     page = session.page
-    current_base = urldefrag(page.url or "")[0]
+    current_base, here = urldefrag(page.url or "")
     target_base, fragment = urldefrag(url)
-    if target_base == current_base and (not fragment or
-                                        fragment.startswith(("/", "!/"))):
+    if target_base == current_base and (fragment.startswith(("/", "!/"))
+                                        or (here and not fragment)):
         # Hash routers are same-document navigations. Calling page.goto() for
         # them can wait for a document event that will never arrive, and the
         # old reload fallback turns a cheap route change into a full reload.
@@ -597,6 +597,10 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
         # location.hash only during initial load, so assigning the hash after
         # the document is live never exercises the handler. Those fall through
         # to goto/reload below with the fragment present from the beginning.
+        # So does the page asked for again with no fragment on either side:
+        # that is a reload. Taken for a route change it did nothing, and the
+        # XSS "did it stick after a clean reload" read the answer to its own
+        # form submit (same URL) back as stored input.
         #
         # Same reasoning as `_click`'s network-idle skip below: a hash-route
         # change is a client-side route change, not a real document load - a
