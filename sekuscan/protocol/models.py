@@ -17,7 +17,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 PROTOCOL_VERSION = "0.1"
-AGENT_VERSION = "0.2.20"
+AGENT_VERSION = "0.2.21"
 ENGINE_VERSION = "0.1.0"
 
 DirectiveKind = Literal[
@@ -328,6 +328,9 @@ class InputSpec(BaseModel):
     placeholder: Optional[str] = None
     required: bool = False
     accept: Optional[str] = None
+    #: For a checkbox or radio only: whether a browser would submit THIS
+    #: member of the group. `None` for every other control.
+    checked: Optional[bool] = None
     hidden: bool = False
     readonly: bool = False
     maxlength: Optional[int] = None

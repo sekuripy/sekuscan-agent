@@ -320,6 +320,10 @@ COLLECT_JS = r"""
       placeholder: el.placeholder || null,
       required: !!el.required,
       accept: el.getAttribute ? (el.getAttribute("accept") || null) : null,
+      // Which member of a checkbox/radio group a browser would submit. Every
+      // member shares one name, so without this the engine cannot tell them
+      // apart and kept whichever came last in tree order.
+      checked: (type === "checkbox" || type === "radio") ? !!el.checked : null,
       hidden: isHidden(el),
       readonly: !!el.readOnly,
       maxlength: el.maxLength && el.maxLength > 0 ? el.maxLength : null,

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.21
+
+- A checkbox or radio group is now reported with the choice that is actually
+  selected. Every member of such a group carries the same name, so the
+  engine kept whichever came last in the page, which is a value no browser
+  would ever send. Any test that depends on the real value - a field whose
+  content reaches a command line, a query or a file path - was running
+  against the wrong one.
+
 ## 0.2.20
 
 - A connection to the engine that dies without being closed is now noticed
