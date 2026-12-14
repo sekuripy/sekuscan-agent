@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.23
+
+- An output directory that cannot be written is now refused before the scan
+  starts, instead of at the end. The report is written when the scan
+  finishes, so a directory the agent could not write used to cost the whole
+  run. This happens with `docker run -v /path:/out` when `/path` does not
+  exist yet - Docker creates it owned by root, and a container running as
+  another user cannot write it. The error names the directory and how to
+  create it.
+- A report that still cannot be written now says the scan completed and
+  prints the command that fetches the report from the engine, which holds
+  its own copy. It used to look like the run had been lost.
+
 ## 0.2.22
 
 - Pointing the scanner at a page now scans the directory that page is in,

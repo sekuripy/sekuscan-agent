@@ -905,6 +905,30 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             os.chmod(out, 0o700)
     except OSError:
         pass
+    # CAN we write here? `makedirs(exist_ok=True)` is happy with a directory
+    # that already exists and is not ours, and the chmod above is allowed to
+    # fail quietly - so nothing had actually established that the report can
+    # be saved until the moment it was saved, at the END of the scan.
+    #
+    # `docker run -v /path:/out` creates a missing /path owned by root (or
+    # the remapped root under userns), mode 0755, while the agent inside
+    # runs as another uid. A run on 2026-12-14 completed all 342,898 steps
+    # and then died with PermissionError on /out/report.json - two hours of
+    # scanning with nothing to show for it. A directory
+    # that cannot be written is worth one second here, not the whole run.
+    probe = os.path.join(out, ".sekuscan-write-test")
+    try:
+        with open(probe, "w", encoding="utf-8") as handle:
+            handle.write("")
+        os.unlink(probe)
+    except OSError as exc:
+        print("error: cannot write to the output directory %s (%s).\n"
+              "       The report is written here when the scan finishes, so "
+              "this would have\n       failed at the END of the run. Point "
+              "--out at a writable directory, or\n       create it first: "
+              "`mkdir -p %s && chmod 777 %s` when a container writes it."
+              % (out, exc.strerror or exc, out, out), file=sys.stderr)
+        return 2
     logging.basicConfig(
         level=logging.WARNING if quiet else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
@@ -1751,12 +1775,27 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         "report.html": os.path.join(out, "report.html"),
         "agent-trace.json": os.path.join(out, "agent-trace.json"),
     }
-    with open(paths["report.json"], "w", encoding="utf-8") as fh:
-        fh.write(report_json)
-    _restrict(paths["report.json"], 0o600)
-    with open(paths["report.html"], "w", encoding="utf-8") as fh:
-        fh.write(report_html)
-    _restrict(paths["report.html"], 0o600)
+    # The scan is OVER by this point and the engine is holding the only other
+    # copy. A write that fails here must not look like the work was lost: say
+    # where the report still is, and how to fetch it, instead of a traceback.
+    try:
+        with open(paths["report.json"], "w", encoding="utf-8") as fh:
+            fh.write(report_json)
+        _restrict(paths["report.json"], 0o600)
+        with open(paths["report.html"], "w", encoding="utf-8") as fh:
+            fh.write(report_html)
+        _restrict(paths["report.html"], 0o600)
+    except OSError as exc:
+        print("error: the scan finished but its report could not be written to "
+              "%s (%s).\n"
+              "       The run COMPLETED and the engine still holds the report. "
+              "Fetch it with:\n"
+              "         curl -H \"X-API-Key: $SEKUSCAN_API_KEY\" \\\n"
+              "              %s/v1/runs/%s/report.json\n"
+              "       (also report.html and report.sarif)."
+              % (out, exc.strerror or exc, engine.rstrip("/"), done.run_id),
+              file=sys.stderr)
+        return 3
     if pdf:
         paths["report.pdf"] = os.path.join(out, "report.pdf")
         pdf_error = render_report_pdf(paths["report.html"], paths["report.pdf"],
