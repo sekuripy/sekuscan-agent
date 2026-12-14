@@ -309,6 +309,13 @@ class AsyncProbeWorker:
                     drop.add("cookie")
                     headers = {k: v for k, v in headers.items()
                                if k.lower() not in drop}
+                    # The headers were never the only place a credential
+                    # travels: a login probe carries the password in its
+                    # BODY, and 307/308 are the two statuses that keep the
+                    # method and the body across the hop.
+                    if spec.get("body_has_secret"):
+                        data = None
+                        wire_data = None
                 if response.status == 303 or (
                         response.status in (301, 302) and method != "GET"):
                     method = "GET"

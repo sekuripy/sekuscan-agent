@@ -32,7 +32,8 @@ from . import relay as relaymod
 from . import settle
 from .bodies import decode_body, is_streaming_body
 from .browser import BrowserSession
-from .redaction import redact_cookie_header, redact_headers, redact_text
+from .redaction import (SECRET_REDACTED, redact_cookie_header,
+                        redact_headers, redact_text)
 from . import pacing, transient
 from .scope import ScopeGuard
 
@@ -85,6 +86,20 @@ def resolve_secret(value: str) -> str:
 _SECRET_HANDLE_RE = re.compile(r"\x00sekuscan-secret:([A-Za-z0-9_-]+)\x00")
 _ESCAPED_SECRET_HANDLE_RE = re.compile(
     r"\\u0000sekuscan-secret:([A-Za-z0-9_-]+)\\u0000")
+
+
+def _has_secret_handle(body: Optional[str]) -> bool:
+    """Does this directive body carry an operator credential?
+
+    Four call sites asked this question with the same two-regex `or`, which
+    is three chances for one of them to grow a difference. The escaped form
+    is not optional: a JSON login body arrives with the handle spelled
+    `\\u0000sekuscan-secret:pw\\u0000`, and a check that looks only for the
+    raw form answers "no" for exactly the request that carries a password.
+    """
+    text = body or ""
+    return bool(_SECRET_HANDLE_RE.search(text)
+                or _ESCAPED_SECRET_HANDLE_RE.search(text))
 
 
 def resolve_secret_text(value: str) -> str:
@@ -1326,7 +1341,7 @@ def _secret_in_body_refused(session: Any, directive: Directive) -> Optional[str]
     """A probe body may carry a secret handle only in a request with a body
     (or a websocket message) to a credential origin - never into a URL."""
     body = directive.body or ""
-    if not (_SECRET_HANDLE_RE.search(body) or _ESCAPED_SECRET_HANDLE_RE.search(body)):
+    if not _has_secret_handle(body):
         return None
     method = "POST" if directive.kind == "probe_ws" else (directive.method or "GET").upper()
     if method not in ("GET", "HEAD") and session.credentials_allowed(directive.url):
@@ -1668,12 +1683,16 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
         # directly (unlike `_probe_http`'s Playwright-buffered path below, which
         # cannot cheaply stop a read already in progress), so it reads exactly one
         # byte more than the sample limit needs and stops there.
-        raw = response.read(capture.body_sample_bytes + 1)[:capture.body_sample_bytes]
+        # ...and no more than the DIRECTIVE asked for, which is not always
+        # the capture default: a literal-query probe granted a larger body
+        # for JS-bundle, spec or sitemap recon was still cut at 8 KB here,
+        # the one transport that ignored its own budget.
+        limit = directive.max_body_bytes or capture.body_sample_bytes
+        raw = response.read(limit + 1)[:limit]
         header_pairs = response.getheaders()
         response_headers = redact_headers(dict(header_pairs))
         set_cookie = _set_cookie_values(header_pairs)
-        body = redact_text(decode_body(raw, response_headers),
-                           capture.body_sample_bytes)
+        body = redact_text(decode_body(raw, response_headers), limit)
         safe_headers = directive.headers or {}
         # Prefer the server's own declared length when it gave one - the
         # read above is deliberately bounded to the sample size, so
@@ -2084,6 +2103,18 @@ def _probe_http(session: BrowserSession, directive: Directive,
                 break
             if not session.credentials_allowed(next_url):
                 _strip_credentials(session, kwargs.get("headers") or {})
+                # The headers were never the only place a credential
+                # travels. A login probe carries the operator's password in
+                # its BODY, resolved from a secret handle inside this
+                # process - and 307/308 are the two statuses that keep the
+                # method and the body, so the hop below leaves them in
+                # place. A sibling in-scope host (a second app, a
+                # subdomain, a CDN the operator scoped) answering 307 then
+                # receives the real password: exactly the axis
+                # `credential_origins` exists to protect, defeated by the
+                # one redirect that preserves what it is protecting.
+                if _has_secret_handle(directive.body):
+                    kwargs.pop("data", None)
             if response.status == 303 or (response.status in (301, 302)
                                           and kwargs["method"] != "GET"):
                 kwargs["method"] = "GET"
@@ -2128,8 +2159,15 @@ def _probe_http(session: BrowserSession, directive: Directive,
             body = redact_text(rendered if rendered is not None
                                else decode_body(raw, headers), limit)
             body_length = len(raw)
-        except Exception:
+        except Exception as exc:
+            # A decode failure used to leave `body=""` with `ok=True` and the
+            # real status, which is indistinguishable from a target that
+            # answered with nothing - `broken` reported as `clean`. Say so in
+            # the sample instead, the way the streaming and over-cap branches
+            # above do, so the probe row shows what happened.
             body_length = 0
+            body = redact_text("[body could not be read: %s]"
+                               % type(exc).__name__, limit)
     # Measured BEFORE any backoff sleep: a rate-limit pause is our own wait,
     # not the application's response time.
     # Kept to microsecond precision on purpose - see `ProbeResponse.elapsed_ms`.
@@ -2224,6 +2262,11 @@ def _build_probe_spec(session: BrowserSession, directive: Directive
         # Names the async hop loop must drop when a redirect leaves
         # `credential_origins` (it carries no session object).
         "credential_headers": list(session.extra_headers or {}),
+        # ... and whether the BODY is a credential too. The worker gets the
+        # body already resolved, so it cannot see the handle itself; 307 and
+        # 308 keep the body across a hop, so without this the operator's
+        # password is re-POSTed to a sibling in-scope origin.
+        "body_has_secret": _has_secret_handle(directive.body),
         # No session cookies: the worker sends it through its own context.
         "anonymous": bool(directive.anonymous),
     }
@@ -2276,8 +2319,11 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
                 body = redact_text(rendered if rendered is not None
                                    else decode_body(raw_body, headers), limit)
                 body_length = len(raw_body)
-            except Exception:
+            except Exception as exc:
+                # See `_probe_http`: an unreadable body is not an empty one.
                 body_length = 0
+                body = redact_text("[body could not be read: %s]"
+                                   % type(exc).__name__, limit)
     elapsed_ms = raw.get("elapsed_ms") or 0
     status = raw.get("status")
     url = raw.get("url") or spec["url"]
@@ -2519,7 +2565,8 @@ def _probe_page_context(session: BrowserSession, directive: Directive,
               return {
                 url: response.url || url, status: response.status,
                 headers: responseHeaders, body: text.slice(0, limit),
-                body_length: text.length, auth_used: !!token
+                body_length: text.length, auth_used: !!token,
+                type: response.type
               };
             }
             """,
@@ -2528,6 +2575,14 @@ def _probe_page_context(session: BrowserSession, directive: Directive,
         headers = redact_headers(dict(raw.get("headers") or {}))
         body = redact_text(str(raw.get("body") or ""), limit)
         status = raw.get("status")
+        if raw.get("type") == "opaqueredirect":
+            # `redirect: "manual"` hands back an opaque response: status 0, no
+            # headers, empty text, whatever the server actually said. Left as
+            # it came, that is a redirect reported as a failed empty exchange,
+            # and a check reading it scores the target clean. The
+            # request-context lane follows redirects and would not see this.
+            body = redact_text("[redirect, not followed by the page context]",
+                               limit)
         # Same backoff as the request-context path: a rate limiter does not
         # care which of our two transports asked. Measured before the sleep.
         page_elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -2860,6 +2915,25 @@ def _raw_request(directive: Directive, kwargs: dict[str, Any],
     if directive.anonymous:
         lines.append("X-SekuScan-Note: sent with no cookies and no auth header")
     body = kwargs.get("data")
+    if isinstance(body, str) and _has_secret_handle(directive.body):
+        # What went on the wire holds the operator's real credential,
+        # resolved from its handle inside this process. `scrub_secrets`
+        # takes it back out of everything bound for the engine - but only
+        # for values `register_secret_values` accepted, and that
+        # deliberately skips anything under `MIN_SECRET_LENGTH` or in
+        # `UBIQUITOUS_VALUES`, because scrubbing "admin" would erase the
+        # page rather than protect a secret. A weak password therefore
+        # reached the engine verbatim, in this very field, defeating the
+        # handle mechanism exactly where it was supposed to hold.
+        #
+        # The directive's OWN body is what the engine sent us. Showing that
+        # back, with the handle spelled as a redaction, leaks nothing
+        # whatever the password is - and is also the more honest repeater
+        # text, since it names the field rather than pasting a credential
+        # into a report.
+        body = _ESCAPED_SECRET_HANDLE_RE.sub(
+            SECRET_REDACTED,
+            _SECRET_HANDLE_RE.sub(SECRET_REDACTED, directive.body or ""))
     text = "\r\n".join(lines) + "\r\n\r\n" + (body if isinstance(body, str) else "")
     return redact_text(text, limit)
 

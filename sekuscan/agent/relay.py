@@ -587,6 +587,12 @@ class _RelayHandler(socketserver.BaseRequestHandler):
             self._reject(405, "only CONNECT is supported")
             return
         host, _, port_s = parts[1].rpartition(":")
+        # `CONNECT [::1]:8443` leaves the brackets on the host, while
+        # `parse_origin` reads the same origin as `::1` (urlsplit strips
+        # them), so every IPv6-literal target read as out of scope and the
+        # one host the operator named was unreachable.
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
         if not host or not port_s.isdigit():
             self._reject(400, "malformed CONNECT target")
             return
@@ -638,6 +644,15 @@ class _RelayHandler(socketserver.BaseRequestHandler):
                     break
                 method, path, headers, body = request
                 close_after = _header(headers, "Connection").lower() == "close"
+                if not relay.request_allowed(host, port, path):
+                    try:
+                        _write_http_response(
+                            tls_sock, 403, "Forbidden",
+                            [("Content-Type", "text/plain")],
+                            b"outside the run's scope")
+                    except OSError:
+                        pass
+                    break
                 try:
                     status, reason, resp_headers, resp_body = upstream.send(
                         method, path, headers, body)
@@ -726,6 +741,37 @@ class Relay:
             context = _mint_leaf_context(host, self._cert_dir.name)
             self._tls_contexts[host] = context
             return context
+
+    def request_allowed(self, host: str, port: int, path: str) -> bool:
+        """Full scope containment for ONE intercepted request.
+
+        `origin_allowed` judges host and port, which is all a CONNECT line
+        offers and all the splice path can ever know - the requests inside
+        an ordinary tunnel are in TLS this relay does not terminate, and the
+        agent's own `ScopeGuard` enforces the path on every URL it sees.
+
+        The NTLM interception path is different in the one way that
+        matters: it DOES terminate the TLS, it reads each request, and it
+        re-sends it upstream carrying the target's NTLM credentials. Under
+        a path-scoped origin (`https://host/app`) that let page script ask
+        for `/admin` and had the relay authenticate the request - an
+        identity the route guard's "no credentials off-scope" rule never
+        covers, because the relay is what adds them. Judge the whole URL
+        before forwarding anything.
+        """
+        if self.scope is None:
+            return True
+        if not (path or "").startswith("/"):
+            return False          # CONNECT-style or absolute-form: not ours
+        bracketed = "[%s]" % host if ":" in host else host
+        for scheme in ("https", "http"):
+            url = "%s://%s:%d%s" % (scheme, bracketed, port, path)
+            if scoping.decide(url, self.scope.origins or (),
+                              self.scope.deny_substrings or (),
+                              bool(self.scope.allow_subdomains),
+                              self.scope.max_depth).allowed:
+                return True
+        return False
 
     def origin_allowed(self, host: str, port: int) -> bool:
         """Host/port containment. `scope=None` means "no restriction"; both

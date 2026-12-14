@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.22
+
+- Pointing the scanner at a page now scans the directory that page is in,
+  not that one address. Before this, `--target https://site/app/index.html`
+  told the engine the scan was allowed to visit exactly that URL and
+  nothing else, so every link on the page was out of scope and the scan
+  finished with no findings and no error. A target that names a directory
+  was never affected.
+- A password that is short or common is no longer written into a report.
+  Values given on `--password`, and values the scan reads from the target
+  itself, are held under a handle that the agent resolves only when the
+  request goes out. Short and common ones were being resolved too early
+  and could reach the engine in a recorded request body.
+- A response body the agent cannot decode is now reported as unreadable
+  instead of as empty. A broken encoding used to look exactly like a page
+  with nothing on it, so a test that found nothing was recorded as a clean
+  result rather than a failed read.
+- A redirect seen from inside the page is reported as a redirect. It used
+  to arrive as status 0 with no body, which is what a failed request also
+  looks like.
+- A probe allowed a larger response body now gets it. One request lane read
+  only the default sample size, so a script bundle, an API description or a
+  sitemap fetched through it came back cut short.
+- The proxy accepts an IPv6 address written in brackets, which is how a
+  browser asks for one. `https://[::1]:8443` in scope used to refuse every
+  request to it.
+- When the scan is given credentials for the target and the proxy adds them
+  to each request, a request outside the scan's scope is now refused before
+  it is sent, so those credentials are never used off scope.
+
 ## 0.2.21
 
 - A checkbox or radio group is now reported with the choice that is actually

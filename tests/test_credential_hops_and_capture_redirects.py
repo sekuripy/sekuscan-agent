@@ -52,6 +52,65 @@ def test_probe_http_strips_credentials_on_non_credential_hop():
     assert "x-probe" in hop
 
 
+HANDLE = "\x00sekuscan-secret:pw\x00"
+
+
+def _hops(status):
+    """Follow `status` from the credential origin to a sibling in scope."""
+    seen = []
+
+    def fetch(url, **kw):
+        seen.append((url, kw.get("data")))
+        return Resp(status, "http://b.test/x", url) \
+            if url.startswith("http://a.test") else Resp(200, None, url)
+
+    d = Directive(id="d1", kind="probe_http", url="http://a.test/login",
+                  method="POST", body="user=admin&pass=" + HANDLE)
+    _probe_http(_session(fetch), d, CaptureRules(), _guard())
+    assert len(seen) == 2, seen
+    return seen
+
+
+def test_a_307_does_not_re_send_the_password_to_a_sibling_origin():
+    """307 and 308 are the two statuses that keep the method AND the body.
+    Stripping the headers left the operator's password - resolved from its
+    secret handle inside the agent - sitting in `data`, and the sibling
+    host got it."""
+    for status in (307, 308):
+        first, hop = _hops(status)
+        assert first[1], "the login probe never carried a body"
+        assert not hop[1], "status %d re-sent the body" % status
+
+
+def test_a_307_to_the_credential_origin_itself_keeps_the_body():
+    """Only a hop OFF the credential origin loses it."""
+    seen = []
+
+    def fetch(url, **kw):
+        seen.append((url, kw.get("data")))
+        return Resp(307, "http://a.test/next", url) \
+            if url.endswith("/login") else Resp(200, None, url)
+
+    d = Directive(id="d1", kind="probe_http", url="http://a.test/login",
+                  method="POST", body="user=admin&pass=" + HANDLE)
+    _probe_http(_session(fetch), d, CaptureRules(), _guard())
+    assert len(seen) == 2 and seen[1][1], "the body was dropped in-origin"
+
+
+def test_a_body_with_no_secret_still_follows_a_307():
+    seen = []
+
+    def fetch(url, **kw):
+        seen.append((url, kw.get("data")))
+        return Resp(307, "http://b.test/x", url) \
+            if url.startswith("http://a.test") else Resp(200, None, url)
+
+    d = Directive(id="d1", kind="probe_http", url="http://a.test/search",
+                  method="POST", body="q=hello")
+    _probe_http(_session(fetch), d, CaptureRules(), _guard())
+    assert len(seen) == 2 and seen[1][1] == "q=hello"
+
+
 def test_async_hop_strips_credentials():
     from sekuscan.agent.async_probe import AsyncProbeWorker
     seen = []
@@ -73,6 +132,37 @@ def test_async_hop_strips_credentials():
         pass  # response post-processing on the stub is irrelevant here
     assert "Authorization" in seen[0] and len(seen) == 2
     assert not ({"authorization", "cookie"} & {k.lower() for k in seen[1]})
+
+
+def test_the_async_hop_drops_a_secret_body_on_307_too():
+    """The worker gets the body already resolved, so it cannot see the
+    handle - the builder tells it with `body_has_secret`."""
+    from sekuscan.agent.async_probe import AsyncProbeWorker
+
+    def run(body_has_secret):
+        seen = []
+
+        class Ctx:
+            async def fetch(self, url, **kw):
+                seen.append(kw.get("data"))
+                return Resp(307, "http://b.test/x", url) if len(seen) == 1 \
+                    else Resp(200, None, url)
+
+        w = AsyncProbeWorker.__new__(AsyncProbeWorker)
+        spec = {"directive_id": "d", "url": "http://a.test/login",
+                "method": "POST", "headers": {}, "body": "pass=hunter2",
+                "credential_headers": [], "max_redirects": 5,
+                "body_has_secret": body_has_secret}
+        try:
+            asyncio.run(w._one(Ctx(), spec, lambda u: (True, ""),
+                               lambda u: u.startswith("http://a.test")))
+        except Exception:
+            pass  # response post-processing on the stub is irrelevant here
+        assert len(seen) == 2, seen
+        return seen
+
+    assert run(True)[1] is None, "the password followed the 307"
+    assert run(False)[1] == "pass=hunter2", "an ordinary body was dropped"
 
 
 def test_capture_fetch_is_scope_checked_per_hop():

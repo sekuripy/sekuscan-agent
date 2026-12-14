@@ -30,7 +30,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ValidationError
 
@@ -131,6 +131,45 @@ def _origin_only(url: str) -> str:
 
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+#: Extensions that mark the last path segment as a PAGE rather than a
+#: directory. An explicit list on purpose: anything with a dot in it would
+#: also catch `/app.v2`, and widening an operator's scope by guessing is the
+#: one mistake this must not make.
+PAGE_EXTENSIONS = (
+    ".html", ".htm", ".xhtml", ".shtml", ".php", ".php3", ".php4", ".php5",
+    ".php7", ".phtml", ".jsp", ".jspx", ".jspa", ".jhtml", ".asp", ".aspx",
+    ".ashx", ".asmx", ".axd", ".do", ".action", ".cgi", ".pl", ".py", ".rb",
+    ".cfm", ".cfml", ".ssp", ".erb",
+)
+
+
+def default_scope(target: str) -> str:
+    """The scope a bare `--target` implies: the DIRECTORY, not the page.
+
+    `scope or [target]` handed the engine the start url verbatim, and
+    `protocol/scoping.py` enforces a path boundary - so
+    `--target https://app.test/login.php` scoped the run to exactly that one
+    url. Every link on the page, and the page's own stylesheet, were out of
+    scope; the crawl ended after the entry state and the run reported
+    "completed (finished)" with nothing found. Measured on an index page
+    carrying 268 links: 3 states crawled, 0 surfaces, 0 findings, exit 0.
+    With the directory as the scope, the same target and the same 300
+    seconds gave 64 affected locations. A blind scan that reads as a clean
+    one is the worst failure this scanner has, and this one was reachable by
+    the most ordinary invocation there is.
+
+    Only a recognised page extension is dropped. A path with no extension is
+    kept whole: `https://host/app` may be a directory, and `scoping.decide`
+    already admits everything under it.
+    """
+    parts = urlsplit(target or "")
+    path = parts.path or ""
+    segment = path.rsplit("/", 1)[-1]
+    if segment and segment.lower().endswith(PAGE_EXTENSIONS):
+        path = path[:len(path) - len(segment)]
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 def _pipe_split(resp: StepResponse) -> list[StepResponse]:
@@ -1000,7 +1039,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
 
     try:
         run = client.create_run(RunCreateRequest(
-            target=target, scope=scope or [target], profile=profile,
+            target=target, scope=scope or [default_scope(target)],
+            profile=profile,
             risk=risk,
             max_depth=max_depth,
             max_actions=max_steps, max_seconds=max_seconds,
@@ -1055,7 +1095,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     # directive after this point is authorized against whatever `guard` holds.
     if max_capture_bytes:
         run.capture = clamp_capture(run.capture, max_capture_bytes)
-    scope_problem = _scope_not_widened(scope or [target], deny or [], run.scope, max_depth)
+    scope_problem = _scope_not_widened(scope or [default_scope(target)],
+                                       deny or [], run.scope, max_depth)
     if scope_problem:
         print(f"error: {scope_problem}; refusing rather than trusting it",
               file=sys.stderr)
