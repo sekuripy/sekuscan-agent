@@ -1311,7 +1311,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 json.dump({"target": target, "profile": profile,
                            "stop_reason": message, "steps": steps,
                            "trace": list(trace), "browser_sandbox": None,
-                           "egress": []}, fh, indent=2, default=str)
+                           "egress": []}, fh, separators=(",", ":"), default=str)
             _restrict(path, 0o600)
         except Exception:
             pass
@@ -1815,7 +1815,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         json.dump({"run_id": done.run_id, "target": target, "profile": profile,
                    "stop_reason": stop_reason, "steps": steps, "trace": trace,
                    "browser_sandbox": browser_sandboxed, "egress": egress},
-                  fh, indent=2, default=str)
+                  fh, separators=(",", ":"), default=str)
     _restrict(paths["agent-trace.json"], 0o600)
 
     report = json.loads(report_json)
@@ -1931,7 +1931,10 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
 
 def _safe_directive(directive: Any) -> dict:
     """Never let credentials reach the on-disk trace."""
-    payload = directive.model_dump()
+    # Every Directive carries ~50 fields, most of them None on any one step:
+    # keeping them made a 296k-directive trace 525 MB. Omitting Nones cuts a
+    # directive by ~36% without changing any value a reader can act on.
+    payload = directive.model_dump(exclude_none=True)
     if payload.get("sensitive"):
         payload["values"] = {k: "<redacted>" for k in (payload.get("values") or {})}
     return payload

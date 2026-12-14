@@ -1748,27 +1748,37 @@ class BrowserSession:
             try:
                 request = response.request
                 resource_type = request.resource_type
-                # `all_headers()`, not `headers`: Playwright documents the
-                # cheap accessor as omitting cookie headers (`Set-Cookie`),
-                # so using it would make every application look cookie-less.
-                # `all_headers()` is an IPC round trip, a small cost per
-                # response. The fallback keeps the cheap value if the round
-                # trip fails rather than losing the event.
-                headers = (_safe(lambda: response.all_headers(), None)
-                           or _safe(lambda: response.headers, {}) or {})
-                # `all_headers()` is still a map, so a response setting more
-                # than one `Set-Cookie` (a session cookie plus a CSRF cookie,
-                # say) would collapse to whichever arrived last.
-                # `headers_array()` is the Playwright accessor that does not
-                # combine repeated header names - see `NetworkEvent.set_cookie`.
-                # The whole comprehension goes through `_safe`, not just the
-                # `headers_array()` call: an unexpected return value that is
-                # not iterable must not drop the entire response event.
-                set_cookie = _safe(lambda: [
-                    redact_text(str(pair.get("value", "")), 400)
-                    for pair in response.headers_array() or []
-                    if str(pair.get("name", "")).lower() == "set-cookie"
-                ], [])
+                # `headers_array()` carries every header (including repeated
+                # `Set-Cookie` values that the `headers` map omits; Playwright
+                # documents the cheap map accessor as omitting them). Reading
+                # it once serves both fields; it used to be two cold Playwright
+                # round trips per response (`all_headers` + `headers_array`).
+                header_pairs = _safe(lambda: response.headers_array(), None)
+                if isinstance(header_pairs, list) and header_pairs:
+                    headers = {}
+                    set_cookie = []
+                    for pair in header_pairs:
+                        if not isinstance(pair, dict):
+                            continue
+                        low = str(pair.get("name", "")).lower()
+                        value = str(pair.get("value", ""))
+                        if low == "set-cookie":
+                            set_cookie.append(redact_text(value, 400))
+                            # The legacy dict field stays lossy (last wins);
+                            # `NetworkEvent.set_cookie` carries them all.
+                            headers[low] = value
+                        elif low in headers:
+                            headers[low] = f"{headers[low]}, {value}"
+                        else:
+                            headers[low] = value
+                else:
+                    headers = (_safe(lambda: response.all_headers(), None)
+                               or _safe(lambda: response.headers, {}) or {})
+                    set_cookie = _safe(lambda: [
+                        redact_text(str(pair.get("value", "")), 400)
+                        for pair in response.headers_array() or []
+                        if str(pair.get("name", "")).lower() == "set-cookie"
+                    ], [])
                 req_headers = _safe(lambda: request.headers, {}) or {}
                 mime = (headers.get("content-type") or "").split(";")[0].strip()
                 body: Optional[str] = None
@@ -1788,7 +1798,37 @@ class BrowserSession:
                 if resource_type in BODY_TYPES and (_texty(mime) or is_binary_grpc) and (
                         declared_length is None or
                         declared_length <= _MAX_BUFFERED_BODY_BYTES):
-                    if is_streaming_body(headers) or _still_downloading(request):
+                    # The catch-all route guard disables Chromium's HTTP cache,
+                    # so every navigation of a page re-fetches its static
+                    # bundles (a measured page loaded 84 KB + 8 KB + 1.7 KB of
+                    # scripts on every one of 12k navigations). Reading them
+                    # through CDP again is ~7 ms per navigation; the same
+                    # validator+length means the bytes are the same, so keep
+                    # the decoded/redacted sample in memory instead.
+                    cache = getattr(self, "_network_body_cache", None)
+                    if cache is None:
+                        cache = self._network_body_cache = {}
+                    validator = (headers.get("etag")
+                                 or headers.get("last-modified"))
+                    cache_key = None
+                    # Static assets only: a document/xhr/fetch answer is
+                    # evidence, and two same-length probes POSTed to one URL
+                    # that sends a fixed Last-Modified would share one body.
+                    if validator and declared_length is not None \
+                            and resource_type in ("script", "stylesheet") \
+                            and (request.method or "GET").upper() == "GET":
+                        cache_key = (response.url, response.status, mime,
+                                     resource_type, validator, declared_length,
+                                     is_binary_grpc,
+                                     self.capture.body_sample_bytes)
+                    cached = cache.get(cache_key) if cache_key else None
+                    if cached is not None:
+                        body, length = cached
+                        # Move this key to the freshest end so eviction is
+                        # oldest-unused rather than insertion-ordered.
+                        cache.pop(cache_key, None)
+                        cache[cache_key] = cached
+                    elif is_streaming_body(headers) or _still_downloading(request):
                         # A stream has no end to buffer to. See `is_streaming_body`:
                         # passive capture runs outside the action deadline, so an
                         # SSE endpoint would otherwise wedge the whole agent. A
@@ -1797,19 +1837,22 @@ class BrowserSession:
                         raw = None
                     else:
                         raw = _safe(lambda: response.body(), None)
-
-                    if raw is not None:
-                        length = len(raw)
-                        # Charset-aware: see `bodies.decode_body`. A
-                        # legacy page decoded as UTF-8 loses every non-ASCII
-                        # byte to U+FFFD before any check sees it.
-                        if is_binary_grpc:
-                            rendered = grpcweb.render_response(raw, headers)
-                            decoded = rendered if rendered is not None \
-                                else decode_body(raw, headers)
-                        else:
-                            decoded = decode_body(raw, headers)
-                        body = redact_text(decoded, self.capture.body_sample_bytes)
+                        if raw is not None:
+                            length = len(raw)
+                            # Charset-aware: see `bodies.decode_body`. A
+                            # legacy page decoded as UTF-8 loses every non-ASCII
+                            # byte to U+FFFD before any check sees it.
+                            if is_binary_grpc:
+                                rendered = grpcweb.render_response(raw, headers)
+                                decoded = rendered if rendered is not None \
+                                    else decode_body(raw, headers)
+                            else:
+                                decoded = decode_body(raw, headers)
+                            body = redact_text(decoded, self.capture.body_sample_bytes)
+                            if cache_key is not None:
+                                cache[cache_key] = (body, length)
+                                if len(cache) > 256:
+                                    cache.pop(next(iter(cache)))
                 elif declared_length is not None:
                     length = declared_length
                 if length is None:

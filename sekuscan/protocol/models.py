@@ -11,14 +11,60 @@ rules to every directive and observation (see `agent/scope.py` and
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 PROTOCOL_VERSION = "0.1"
-AGENT_VERSION = "0.2.23"
-ENGINE_VERSION = "0.1.0"
+
+#: ONE product version. The agent and the engine live in this repository and
+#: ship from the same commit, so there is one thing to version and this is
+#: the only place it is written down.
+#:
+#: There used to be two. `AGENT_VERSION` was bumped every release, tagged and
+#: published; `ENGINE_VERSION` was the string "0.1.0" from the first commit
+#: and was never bumped once, through every release the agent had. Nothing
+#: justified the split - the same commit builds both - and the frozen half
+#: was not harmless: it is what the engine puts in a SARIF, OWASP's scorecard
+#: generator prints whatever a tool declares, and there has never been a
+#: SekuScan 0.1.0 for it to print.
+#:
+#: `bin/sekuscan-agent-export` reads this line to stamp the published wheel,
+#: so keep it a plain string literal on one line.
+VERSION = "0.2.24"
+
+#: What the agent reports on the wire and what the published wheel is
+#: numbered. Same release, same number.
+AGENT_VERSION = VERSION
+
+
+def _build_revision() -> str:
+    """The commit this engine was deployed from, or "" when not deployed."""
+    rev = os.environ.get("SEKUSCAN_REVISION", "")
+    if not rev:
+        root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        try:
+            with open(os.path.join(root, "REVISION"), encoding="utf-8") as fh:
+                rev = fh.read()
+        except OSError:
+            return ""
+    # It lands in a published artifact, so it is not taken on trust: semver
+    # build metadata is dot-separated alphanumerics and hyphens, nothing else.
+    rev = re.sub(r"[^0-9A-Za-z.-]", "", rev.strip())[:40]
+    return rev.strip(".-")
+
+
+#: The same product version, plus the commit the engine was deployed from
+#: when there is one - the engine ships continuously, so the build it is
+#: running is worth naming and nobody has to maintain it. Semver build
+#: metadata (`0.2.23+de01ea2`), which is valid semver and therefore legal in
+#: SARIF's `semanticVersion`. A working tree has no REVISION file and keeps
+#: the bare number, which is right: it is not a deployment.
+_REVISION = _build_revision()
+ENGINE_VERSION = "%s+%s" % (VERSION, _REVISION) if _REVISION else VERSION
 
 DirectiveKind = Literal[
     "navigate",

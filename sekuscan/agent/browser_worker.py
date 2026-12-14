@@ -144,6 +144,10 @@ def _browser_executor(init: dict[str, Any]) -> tuple[dict[str, Callable], dict]:
     # same lifetime rule `cli.py`'s own `async_worker` follows in-process
     # (started on the first batch, never per-batch).
     _async_worker_box: list[Any] = []
+    # The endpoint breaker lives beside the batch it guards: in isolated mode
+    # the parent only sees single directives, so a batched dead endpoint used
+    # to be re-probed at full timeout for the whole run.
+    _breaker_box: list[Any] = []
 
     class _Progress:
         """The two `progress` attributes `_run_probe_batch` reads - a real
@@ -162,13 +166,15 @@ def _browser_executor(init: dict[str, Any]) -> tuple[dict[str, Callable], dict]:
         # bound in the enclosing `_browser_executor` scope (see the top of
         # this function) - no need to import it twice.
         from .async_probe import AsyncProbeWorker
-        from .cli import _run_probe_batch
+        from .cli import EndpointBreaker, _run_probe_batch
 
         if not _async_worker_box:
             worker = AsyncProbeWorker(**session.async_worker_kwargs())
             worker.start()
             _async_worker_box.append(worker)
         worker = _async_worker_box[0]
+        if not _breaker_box:
+            _breaker_box.append(EndpointBreaker())
 
         directives = [Directive.model_validate(d) for d in directives_list]
         progress = _Progress(phase)
@@ -176,7 +182,7 @@ def _browser_executor(init: dict[str, Any]) -> tuple[dict[str, Callable], dict]:
         trace: list[dict] = []
         obs = _run_probe_batch(session, directives, guard, session.capture,
                                policy, worker, progress, seq, True,
-                               artifacts, trace)
+                               artifacts, trace, breaker=_breaker_box[0])
         return {
             "observation": obs.model_dump(),
             "trace": trace,

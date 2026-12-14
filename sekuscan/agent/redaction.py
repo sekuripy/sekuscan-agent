@@ -229,7 +229,14 @@ def _scrub_compressed(value: str) -> str:
         text = zlib.decompress(base64.b64decode(value)).decode("utf-8")
     except Exception:
         return ""  # unreadable here means unscrubbable: not sent
-    return base64.b64encode(zlib.compress(scrub_text(text).encode("utf-8"), 6)).decode("ascii")
+    scrubbed = scrub_text(text)
+    if scrubbed == text:
+        # The common case on a credentialed scan: no operator secret in this
+        # body. Recompressing every one of them was pure CPU; the caller
+        # already has the exact string it sent.
+        return value
+    return base64.b64encode(
+        zlib.compress(scrubbed.encode("utf-8"), 6)).decode("ascii")
 
 
 def scrub_secrets(document: Any) -> Any:

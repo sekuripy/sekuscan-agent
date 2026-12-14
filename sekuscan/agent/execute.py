@@ -780,10 +780,10 @@ def _click(session: BrowserSession, directive: Directive) -> Outcome:
         return Outcome(action_result=ActionResult(
             ok=False, error=f"control visibility check failed: {exc}"[:300]),
             capture_state=False)
-    try:
-        locator.scroll_into_view_if_needed(timeout=2000)
-    except Exception:
-        pass
+    # No separate `scroll_into_view_if_needed()`: a forced click scrolls the
+    # element into view itself (verified on an off-screen control), and the
+    # Playwright helper's stability actionability wait cost 33 ms per click
+    # on a measured control - ~2 minutes over 3,482 clicks in a hosted run.
     locator.click(timeout=3000, no_wait_after=True, force=True)
     # A click in a live SPA does not have a useful network-idle point: a
     # WebSocket, analytics stream, or long-poll keeps the page busy forever.
@@ -1300,6 +1300,31 @@ _FILLABLE_JS = """el => {
     return box.width > 0 && box.height > 0;
 }"""
 
+# One round trip answers what three separate evaluates used to: tag, type and
+# fillability (a measured fill of one field went from 9.8 ms to 4.1 ms).
+_FIELD_INFO_JS = """el => {
+    let fillable = false;
+    try {
+        if (!el.disabled && !el.readOnly) {
+            const style = getComputedStyle(el);
+            if (style.display !== 'none' && style.visibility !== 'hidden') {
+                const box = el.getBoundingClientRect();
+                fillable = box.width > 0 && box.height > 0;
+            }
+        }
+    } catch (e) {}
+    return {tag: (el.tagName || '').toLowerCase(),
+            type: (el.type || '').toLowerCase(),
+            fillable: fillable};
+}"""
+
+
+def _field_info(field: Any) -> dict:
+    info = field.evaluate(_FIELD_INFO_JS)
+    if not isinstance(info, dict):
+        return {"tag": "", "type": "", "fillable": True}
+    return info
+
 
 def _fillable_now(field: Any) -> bool:
     """Can `fill()` work on this field right now? One round trip.
@@ -1356,8 +1381,8 @@ def _fill_field(form: Any, name: str, value: str) -> bool:
             field = form.locator(sel).first
             if field.count() == 0:
                 continue
-            tag = (field.evaluate("el => el.tagName.toLowerCase()") or "")
-            itype = (field.evaluate("el => (el.type || '').toLowerCase()") or "")
+            info = _field_info(field)
+            tag, itype = info["tag"], info["type"]
             if tag == "select":
                 try:
                     field.select_option(value=value, timeout=2000)
@@ -1372,7 +1397,7 @@ def _fill_field(form: Any, name: str, value: str) -> bool:
                 return True
             if itype in ("file", "submit", "button", "image", "reset"):
                 return False
-            if not _fillable_now(field) and not _wait_until_fillable(field):
+            if not info.get("fillable") and not _wait_until_fillable(field):
                 # Structurally un-fillable. Go straight to the assignment the
                 # exception handler below would have reached anyway.
                 raise RuntimeError("field is not fillable")
@@ -1393,15 +1418,15 @@ def _fill_field(form: Any, name: str, value: str) -> bool:
         field = form.get_by_placeholder(name, exact=True).first
         if field.count() == 0:
             return False
-        tag = (field.evaluate("el => el.tagName.toLowerCase()") or "")
-        itype = (field.evaluate("el => (el.type || '').toLowerCase()") or "")
+        info = _field_info(field)
+        tag, itype = info["tag"], info["type"]
         if tag == "select" or itype in ("file", "submit", "button", "image", "reset"):
             return False
         if itype in ("checkbox", "radio"):
             field.check(timeout=2000)
         elif itype == "hidden":
             field.evaluate("(el, v) => { el.value = v; }", value)
-        elif not _fillable_now(field) and not _wait_until_fillable(field):
+        elif not info.get("fillable") and not _wait_until_fillable(field):
             field.evaluate("(el, v) => { el.value = v; }", value)
         else:
             field.fill(value, timeout=FILL_FULL_MS)
@@ -1536,12 +1561,22 @@ def _settle(page: Any, extra_ms: int = 0,
     origin = settle.origin_of(getattr(page, "url", "") or "")
     settle.note_navigation(origin)
     mode = settle.mode_for(origin)
+    shape = settle.shape_of(page) if mode in ("fast", "calibrate") else None
 
     if mode == "fast":
-        if settle.fast_settle(page) is not None:
+        if (settle.is_new_shape(origin, shape)
+                and settle.calibration_is_due(origin)):
+            # A new section/template on a proven origin gets one full
+            # calibration: the measured 650 ms full wait is paid once per
+            # shape instead of on every 25th page of a same-shape crawl, and
+            # a duty limit keeps a site with a new template on every page
+            # from paying it on every page.
+            mode = "calibrate"
+        else:
+            if settle.fast_settle(page) is not None:
+                return
+            _slow_settle(page, extra_ms, wait_network_idle)
             return
-        _slow_settle(page, extra_ms, wait_network_idle)
-        return
 
     if mode == "calibrate":
         # Settle BOTH ways and compare what a check would actually have
@@ -1549,18 +1584,26 @@ def _settle(page: Any, extra_ms: int = 0,
         # runs from where the fast path stopped - so this measures exactly
         # "would stopping early have changed the DOM", not two unrelated
         # page loads.
-        waited = settle.fast_settle(page)
-        if waited is None:
-            settle.record(origin, False)
+        calibration_started = time.monotonic()
+        try:
+            waited = settle.fast_settle(page)
+            if waited is None:
+                settle.record(origin, False)
+                _slow_settle(page, extra_ms, wait_network_idle)
+                return
+            fast_fp = settle.fingerprint(page)
             _slow_settle(page, extra_ms, wait_network_idle)
-            return
-        fast_fp = settle.fingerprint(page)
-        _slow_settle(page, extra_ms, wait_network_idle)
-        slow_fp = settle.fingerprint(page)
-        if fast_fp is None or slow_fp is None:
-            settle.record(origin, False)
-        else:
-            settle.record(origin, fast_fp == slow_fp)
+            slow_fp = settle.fingerprint(page)
+            if fast_fp is None or slow_fp is None:
+                settle.record(origin, False)
+            else:
+                agreed = fast_fp == slow_fp
+                settle.record(origin, agreed)
+                if agreed:
+                    settle.note_shape(origin, shape)
+        finally:
+            settle.note_calibration(origin, calibration_started,
+                                    time.monotonic() - calibration_started)
         return
 
     _slow_settle(page, extra_ms, wait_network_idle)

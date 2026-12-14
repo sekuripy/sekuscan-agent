@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.24
+
+- Faster scans. Pages that look like ones already seen skip the long wait
+  for the page to finish loading, form fields are filled with fewer browser
+  round trips, and unchanged scripts and stylesheets are not read again on
+  every page.
+- A connection to the engine that dies while a request is in flight is now
+  given up after 90 seconds and retried on a new connection. It used to
+  wait 10 minutes.
+- An endpoint that stops answering is now skipped for the rest of the scan
+  instead of being retried at the full timeout every time.
+- `agent-trace.json` is written compactly and without empty fields, which
+  makes it much smaller.
+
 ## 0.2.23
 
 - An output directory that cannot be written is now refused before the scan

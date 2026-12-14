@@ -118,12 +118,39 @@ FAST_MAX_MS = _tunable("SEKUSCAN_FAST_MAX_MS", 3000)
 # paid once per origin, while a scan makes many navigations to the same
 # origin, so calibration is negligible and the re-check is a small overhead.
 CALIBRATION_SAMPLES = 2
-REVALIDATE_EVERY = 25
+#: Periodic re-check of a proven origin's slow path. It was 25; a slow settle
+#: costs ~650 ms against ~62 ms fast, so every 25th navigation of a
+#: 2,500-page same-origin crawl paid ~5 minutes of full waits. New page
+#: STRUCTURES are now calibrated on first sight instead (see `shape_of`), and
+#: this periodic backstop is every 200 navigations.
+REVALIDATE_EVERY = 200
 
 # Origin -> state. Process-global: one agent process is one run.
 _FAST: dict[str, bool] = {}          # origin -> fast path proven safe
 _AGREEMENTS: dict[str, int] = {}     # origin -> consecutive agreeing samples
 _SEEN: dict[str, int] = {}           # origin -> navigations settled
+_SHAPES: dict[str, set[str]] = {}    # origin -> DOM structures already proven
+#: origin -> (started_at, took_seconds) of its last full calibration. A new
+#: page shape earns a calibration only when the origin has not already spent
+#: its duty on one: an application whose every page is a different template
+#: must not pay a ~650 ms full wait per page (the measured case was a scan
+#: with ~20 distinct shapes getting ~11 s slower than its periodic re-check).
+_CALIBRATED: dict[str, tuple[float, float]] = {}
+CALIBRATION_COOLDOWN_S = 2.0
+CALIBRATION_DUTY = 25.0
+
+#: Structural shape of the page the crawler and checks consume: tag counts,
+#: not text length (which differs on every page). A new shape is what a new
+#: section or template looks like, so it is the right trigger for a slow
+#: calibration; pages repeating a proven shape skip the full wait.
+_SHAPE_SCRIPT = """
+() => {
+  const n = (sel) => document.querySelectorAll(sel).length;
+  return [n('a[href]'), n('form'), n('input'), n('button'),
+          n('select'), n('textarea'), n('[onclick]'),
+          n('script[src]')].join(':');
+}
+"""
 
 # Counts in-flight fetch/XHR so the page can answer "is the network quiet"
 # itself, rather than us waiting Playwright's fixed 500ms to infer it.
@@ -179,6 +206,14 @@ INFLIGHT_SCRIPT = """
       }
       return oc.apply(this, arguments);
     };
+  }
+  // Arm the timers-run probe at document start so an ordinary navigation
+  // does not pay a fresh evaluate + wait_for_function round trip before its
+  // settle. A document whose timers are blocked (CSP sandbox without
+  // allow-scripts) never fires this callback; `timers_run` still falls back
+  // to its bounded wait when the flag is not already true.
+  if (window.__sksTimersOk === undefined) {
+    try { setTimeout(() => { window.__sksTimersOk = true; }, 0); } catch (e) {}
   }
   const of = window.fetch;
   if (of) {
@@ -280,6 +315,45 @@ def reset() -> None:
     _FAST.clear()
     _AGREEMENTS.clear()
     _SEEN.clear()
+    _SHAPES.clear()
+    _CALIBRATED.clear()
+
+
+def calibration_is_due(origin: str, now: Optional[float] = None) -> bool:
+    """Has this origin paid for a calibration recently enough?
+
+    A slow pass is throttled to at most 1/(1+`CALIBRATION_DUTY`) of wall
+    time, with a small floor so a fast first calibration does not gate the
+    next page.
+    """
+    started, took = _CALIBRATED.get(origin, (None, 0.0))
+    if started is None:
+        return True
+    stamp = time.monotonic() if now is None else now
+    return stamp - started >= max(CALIBRATION_COOLDOWN_S,
+                                  CALIBRATION_DUTY * took)
+
+
+def note_calibration(origin: str, started: float, took: float) -> None:
+    if origin:
+        _CALIBRATED[origin] = (started, max(0.0, float(took)))
+
+
+def shape_of(page: Any) -> Optional[str]:
+    try:
+        value = page.evaluate(_SHAPE_SCRIPT)
+        return str(value) if value is not None else None
+    except Exception:
+        return None
+
+
+def is_new_shape(origin: str, shape: Optional[str]) -> bool:
+    return bool(origin and shape) and shape not in _SHAPES.get(origin, set())
+
+
+def note_shape(origin: str, shape: Optional[str]) -> None:
+    if origin and shape:
+        _SHAPES.setdefault(origin, set()).add(shape)
 
 
 def mode_for(origin: str) -> str:
@@ -326,6 +400,7 @@ def record(origin: str, agreed: bool) -> None:
 #: How long "do timers run in this document?" may take to answer. A live page
 #: answers within one task; a dead one never does.
 TIMER_PROBE_MS = 300
+_TIMER_PREARMED = "() => window.__sksTimersOk === true"
 _TIMER_ARM = """() => {
   if (window.__sksTimersOk !== true) {
     setTimeout(() => { window.__sksTimersOk = true; }, 0);
@@ -351,6 +426,8 @@ def timers_run(page: Any) -> bool:
     caller's own fallbacks behave as usual.
     """
     try:
+        if page.evaluate(_TIMER_PREARMED):
+            return True
         if page.evaluate(_TIMER_ARM):
             return True
         page.wait_for_function(_TIMER_FIRED, timeout=TIMER_PROBE_MS,

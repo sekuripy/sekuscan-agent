@@ -50,6 +50,14 @@ MAX_CONNECTION_AGE_S = 60.0
 _KEEPALIVE_IDLE_S = 30
 _KEEPALIVE_INTERVAL_S = 10
 _KEEPALIVE_PROBES = 6
+#: Keepalive probes only run while the connection is idle. Once a request has
+#: been written into a dead path (the router/NAT vanished, the peer is gone),
+#: the bytes sit unacknowledged in the kernel's retransmission queue and the
+#: keepalive timer does not help: the read waits out `READ_CEILING_S` (10
+#: minutes) even though a fresh connection would work at once. TCP_USER_TIMEOUT
+#: makes the kernel give up on unacknowledged data after this many ms, so the
+#: dead request fails and `_call_with_retry` retries it on a new connection.
+_USER_TIMEOUT_MS = 90_000
 
 
 def _keepalive_options() -> list[tuple]:
@@ -63,6 +71,9 @@ def _keepalive_options() -> list[tuple]:
         option = getattr(socket, name, None)
         if option is not None:
             out.append((socket.IPPROTO_TCP, option, value))
+    option = getattr(socket, "TCP_USER_TIMEOUT", None)
+    if option is not None:
+        out.append((socket.IPPROTO_TCP, option, _USER_TIMEOUT_MS))
     return out
 #: Answers that mean "the engine is briefly not there", not "the engine said
 #: no": a reverse proxy whose backend is restarting or unreachable. They are
