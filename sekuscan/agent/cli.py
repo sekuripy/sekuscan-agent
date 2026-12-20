@@ -39,6 +39,7 @@ from ..protocol.models import (
     AGENT_VERSION,
     PIPE_HOLD,
     PROTOCOL_VERSION,
+    REPORT_BRIEF_SECTIONS,
     SECRET_MFA_CODE,
     SECRET_PASSWORD,
     ActionResult,
@@ -1958,31 +1959,40 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         _close_client()
         return 3
 
-    try:
-        report_json = _call_with_retry(
-            client.fetch_text, f"/v1/runs/{done.run_id}/report.json")
-        report_html = _call_with_retry(
-            client.fetch_text, f"/v1/runs/{done.run_id}/report.html")
-    except EngineError as exc:
-        print(f"error: report download failed: {exc}", file=sys.stderr)
-        _close_client()
-        return 3
     paths = {
         "report.json": os.path.join(out, "report.json"),
         "report.html": os.path.join(out, "report.html"),
         "agent-trace.json": os.path.join(out, "agent-trace.json"),
     }
-    # The scan is OVER by this point and the engine is holding the only other
-    # copy. A write that fails here must not look like the work was lost: say
-    # where the report still is, and how to fetch it, instead of a traceback.
+    # Streamed to disk: a large scan's report.json is over 500 MB, and holding
+    # it, then parsing it for 1 MB of SARIF, took the agent past 2 GB. What
+    # this process reads comes from the engine's brief, unless a CI gate
+    # needs the issues, which only the whole report has.
+    gating = fail_on not in ("", "none") or bool(baseline)
+    report_path = f"/v1/runs/{done.run_id}/report.json"
     try:
-        with open(paths["report.json"], "w", encoding="utf-8") as fh:
-            fh.write(report_json)
+        _call_with_retry(client.fetch_to_file, report_path, paths["report.json"])
         _restrict(paths["report.json"], 0o600)
-        with open(paths["report.html"], "w", encoding="utf-8") as fh:
-            fh.write(report_html)
+        _call_with_retry(client.fetch_to_file,
+                         f"/v1/runs/{done.run_id}/report.html", paths["report.html"])
         _restrict(paths["report.html"], 0o600)
+        if gating:
+            with open(paths["report.json"], encoding="utf-8") as fh:
+                report = json.load(fh)
+        else:
+            # An engine without the brief answers with the whole report,
+            # which reads the same.
+            report = json.loads(_call_with_retry(
+                client.fetch_text, report_path + "?sections="
+                + ",".join(sorted(REPORT_BRIEF_SECTIONS))))
+    except EngineError as exc:
+        print(f"error: report download failed: {exc}", file=sys.stderr)
+        _close_client()
+        return 3
     except OSError as exc:
+        # The scan is OVER by this point and the engine is holding the only
+        # other copy. A write that fails here must not look like the work was
+        # lost: say where the report still is, and how to fetch it.
         print("error: the scan finished but its report could not be written to "
               "%s (%s).\n"
               "       The run COMPLETED and the engine still holds the report. "
@@ -2014,7 +2024,6 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                  "browser_sandbox": browser_sandboxed, "egress": egress})
     trace.close()
 
-    report = json.loads(report_json)
     # SARIF as its own file, because that is the form consumers want:
     # `--sarif-file` for the GitHub upload action, a GitLab report artefact,
     # an IDE problems panel. It is inside report.json too, but nothing takes a

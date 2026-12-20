@@ -320,6 +320,28 @@ class EngineClient:
             raise EngineError(f"{resp.status_code} {path}: {resp.text[:200]}")
         return resp.text
 
+    def fetch_to_file(self, path: str, dest: str) -> None:
+        """Fetch a report file straight to `dest`, a piece at a time.
+
+        A large scan's report.json is over 500 MB; read whole, the agent held
+        it as bytes and as text at once. Errors classify as in `fetch_text`.
+        """
+        try:
+            with self._fresh().stream("GET", f"{self.base_url}{path}",
+                                      headers=self._run_headers()) as resp:
+                if resp.status_code in TRANSIENT_STATUS:
+                    raise EngineUnreachable(
+                        f"engine unreachable: {resp.status_code} {path}")
+                if resp.status_code >= 400:
+                    resp.read()
+                    raise EngineError(f"{resp.status_code} {path}: {resp.text[:200]}")
+                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    for chunk in resp.iter_bytes(1 << 20):
+                        fh.write(chunk)
+        except httpx.HTTPError as exc:
+            raise EngineUnreachable(f"engine unreachable: {exc}") from exc
+
 
 def trust_context(ca_cert: Optional[str] = None) -> "ssl.SSLContext":
     """What the engine link verifies against: the OS store AND public roots.

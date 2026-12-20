@@ -79,8 +79,12 @@ class _Engine:
     def complete(self, reason, artifacts=None):
         return SimpleNamespace(run_id="r")
 
+    def fetch_to_file(self, path, dest):
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(self.fetch_text(path))
+
     def fetch_text(self, path):
-        return json.dumps({"summary": {}, "coverage": {}}) if path.endswith("json") else "<html/>"
+        return json.dumps({"summary": {}, "coverage": {}}) if "json" in path else "<html/>"
 
     def close(self):
         pass

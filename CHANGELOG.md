@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.26
+
+- Form tests that name their submit button work again. In 0.2.25 almost
+  every one reported a failure after the form was sent.
+- The report is saved to disk as it downloads, and the agent reads only the
+  parts it needs from the engine. A large scan's report.json is over 500 MB,
+  and reading it whole could run a 2 GB machine out of memory at the end.
+
 ## 0.2.25
 
 - The agent's memory no longer grows with every request it sends. Each

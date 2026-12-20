@@ -1014,10 +1014,10 @@ def _fill_submit_after_method(session: BrowserSession, directive: Directive,
             # the DOM - its handler is a script, and the request that script
             # builds is often not the form's declared fields at all (a field
             # added at submit time is the common shape).
-            for selector in ("button[type=submit]", "input[type=submit]",
-                             "button:not([type]), button[type=button], "
-                             "input[type=button]"):
-                candidate = form.locator(selector).first
+            for tier in ("button[type=submit]", "input[type=submit]",
+                         "button:not([type]), button[type=button], "
+                         "input[type=button]"):
+                candidate = form.locator(tier).first
                 if candidate.count() > 0:
                     btn = candidate
                     break
@@ -1034,7 +1034,8 @@ def _fill_submit_after_method(session: BrowserSession, directive: Directive,
     # network-idle timeout.
     _settle_after_interaction(page, submit_token, extra_ms=400)
     return Outcome(action_result=ActionResult(
-        ok=True, detail={"selector": selector, "filled": list(filled),
+        ok=True, detail={"selector": directive.selector or "form",
+                         "filled": list(filled),
                          "extra_filled": extra_filled,
                          "submitted_via": submitted, "url": page.url,
                          "form_action": form_action,

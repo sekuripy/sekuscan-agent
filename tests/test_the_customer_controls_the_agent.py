@@ -259,9 +259,13 @@ def _drive(capture, max_seconds=None, max_capture_bytes=None, clock=None, **extr
             seen["reason"] = reason
             return SimpleNamespace(run_id="run-test")
 
+        def fetch_to_file(self, path, dest):
+            with open(dest, "w", encoding="utf-8") as fh:
+                fh.write(self.fetch_text(path))
+
         def fetch_text(self, path):
             return (json.dumps({"summary": {}, "coverage": {}})
-                    if path.endswith("report.json") else "<html></html>")
+                    if "report.json" in path else "<html></html>")
 
         def close(self):
             pass
