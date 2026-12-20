@@ -172,7 +172,12 @@ INFLIGHT_SCRIPT = """
   // count.
   window.__sksTimerMax = __SKS_TIMER_MAX__;
   const ot = window.setTimeout;
+  // Keep a reference to the native timer for our own settle loops. A page
+  // is free to replace window.setTimeout with a no-op (or a stub that never
+  // invokes callbacks); _SETTLE_SCRIPT must still be able to tick instead
+  // of hanging the synchronous evaluate forever.
   if (ot) {
+    try { window.__sksNativeSetTimeout = ot; } catch (e) {}
     window.setTimeout = function (fn, delay) {
       const ms = Number(delay) || 0;
       if (typeof fn !== 'function' || ms > window.__sksTimerMax) {
@@ -213,7 +218,10 @@ INFLIGHT_SCRIPT = """
   // allow-scripts) never fires this callback; `timers_run` still falls back
   // to its bounded wait when the flag is not already true.
   if (window.__sksTimersOk === undefined) {
-    try { setTimeout(() => { window.__sksTimersOk = true; }, 0); } catch (e) {}
+    try {
+      const prearm = window.__sksNativeSetTimeout || setTimeout;
+      prearm(() => { window.__sksTimersOk = true; }, 0);
+    } catch (e) {}
   }
   const of = window.fetch;
   if (of) {
@@ -273,7 +281,8 @@ _SETTLE_SCRIPT = """
         && now - lastBusy >= cfg.net
         && now - lastMutation >= cfg.dom) { stop(now - start); return; }
     if (now - start >= cfg.max) { stop(now - start); return; }
-    setTimeout(tick, 15);
+    const schedule = window.__sksNativeSetTimeout || window.setTimeout;
+    schedule(tick, 15);
   };
   tick();
 })
@@ -403,7 +412,8 @@ TIMER_PROBE_MS = 300
 _TIMER_PREARMED = "() => window.__sksTimersOk === true"
 _TIMER_ARM = """() => {
   if (window.__sksTimersOk !== true) {
-    setTimeout(() => { window.__sksTimersOk = true; }, 0);
+    const arm = window.__sksNativeSetTimeout || window.setTimeout;
+    arm(() => { window.__sksTimersOk = true; }, 0);
   }
   return window.__sksTimersOk === true;
 }"""

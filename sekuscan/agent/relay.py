@@ -470,6 +470,12 @@ def _dial_upstream(spec: UpstreamSpec, host: str, port: int) -> socket.socket:
         sock = socket.create_connection((spec.host, spec.port),
                                         timeout=CONNECT_TIMEOUT_S)
         try:
+            if spec.scheme == "https":
+                # The parent proxy is an HTTPS endpoint: the CONNECT line and
+                # Proxy-Authorization (Basic/Digest/NTLM) must travel inside
+                # TLS to it, not in cleartext on the raw TCP socket.
+                context = ssl.create_default_context()
+                sock = context.wrap_socket(sock, server_hostname=spec.host)
             _http_connect_chain(sock, host, port, spec)
         except Exception:
             sock.close()
@@ -1085,20 +1091,34 @@ class _NtlmUpstream:
         # after two tries rather than looping.
         for attempt in (0, 1):
             reused_auth = self._authed
+            sent = False
             try:
                 if not self._authed:
                     self._handshake(method, path, headers)
+                sent = True
                 self._conn.request(method, path, body=(body or None), headers=headers)
                 resp = self._conn.getresponse()
                 resp_body = resp.read()
-            except (http.client.HTTPException, OSError):
-                if attempt == 1:
-                    raise
+            except (http.client.HTTPException, OSError) as exc:
                 self._authed = False
                 try:
                     self._conn.close()  # force the next .request() to reconnect
                 except Exception:
                     pass
+                if attempt == 1:
+                    raise
+                # A non-idempotent body is replayed only when it surely never
+                # reached the target: it was not sent yet, or the reused
+                # keep-alive socket had been closed while idle (the self-heal
+                # case above). Any other failure after the write may mean the
+                # target already processed it.
+                idle_close = reused_auth and isinstance(exc, (
+                    http.client.RemoteDisconnected, ConnectionResetError,
+                    BrokenPipeError))
+                if (sent and not idle_close
+                        and str(method or "GET").upper() not in (
+                            "GET", "HEAD", "OPTIONS")):
+                    raise
                 continue
             if resp.status == 401 and reused_auth and attempt == 0:
                 # We believed this connection was authenticated and skipped

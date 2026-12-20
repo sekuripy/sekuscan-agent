@@ -45,7 +45,7 @@ import time
 
 from . import pacing, transient
 from typing import Any, Callable, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 log = logging.getLogger("sekuscan.agent.async_probe")
 
@@ -240,20 +240,23 @@ class AsyncProbeWorker:
         """One directive's fetch, following redirects one hop at a time -
         the async mirror of `execute.py::_probe_http`'s own loop, kept as
         close to its structure as the sync/async split allows."""
+        elapsed_s = 0.0
         started = time.monotonic()
         url = spec["url"]
         method = spec["method"]
         headers = dict(spec.get("headers") or {})
         data = spec.get("body")
         wire_data = data
-        if spec.get("body_encoding") == "base64" and data is not None:
+        if (spec.get("body_encoding") == "base64"
+                and isinstance(data, str) and data is not None):
             try:
                 wire_data = base64.b64decode(data, validate=True)
             except (ValueError, binascii.Error):
                 return {"directive_id": spec["directive_id"], "ok": False,
                         "error": "probe body refused: invalid base64 encoding",
                         "elapsed_ms": 0, "final_method": method,
-                        "final_data": data, "url": url}
+                        "final_data": data, "final_headers": dict(headers),
+                        "url": url}
         timeout_ms = spec.get("timeout_ms") or 12000
         follow_cap = spec.get("max_redirects")
         if follow_cap is None:
@@ -279,9 +282,12 @@ class AsyncProbeWorker:
                     wait = pacing.claim(_host_of(url), url)
                     if wait:
                         await asyncio.sleep(wait)
-                    tried = time.monotonic()
+                    # Time the application's fetch only - not queueing behind
+                    # batch siblings, pacing waits or retry backoff.
+                    started = time.monotonic()
                     try:
                         response = await context.fetch(url, **kwargs)
+                        elapsed_s += time.monotonic() - started
                         break
                     except Exception as exc:
                         delay = transient.retry_delay(exc, method, attempt)
@@ -289,7 +295,6 @@ class AsyncProbeWorker:
                             raise
                         log.info("probe %s retried after %s", url[:200], exc)
                         await asyncio.sleep(delay)
-                        started += time.monotonic() - tried
                 if response.status not in _REDIRECT_STATUSES or hop == follow_cap:
                     break
                 location = response.headers.get("location")
@@ -306,7 +311,7 @@ class AsyncProbeWorker:
                 # `execute._strip_credentials`, the sync mirror).
                 if credential_check is not None and not credential_check(next_url):
                     drop = {n.lower() for n in spec.get("credential_headers") or ()}
-                    drop.add("cookie")
+                    drop |= {"cookie", "authorization", "proxy-authorization"}
                     headers = {k: v for k, v in headers.items()
                                if k.lower() not in drop}
                     # The headers were never the only place a credential
@@ -316,6 +321,10 @@ class AsyncProbeWorker:
                     if spec.get("body_has_secret"):
                         data = None
                         wire_data = None
+                if (urlparse(next_url).netloc.lower()
+                        != urlparse(url).netloc.lower()):
+                    headers = {k: v for k, v in headers.items()
+                               if k.lower() not in ("host", ":authority")}
                 if response.status == 303 or (
                         response.status in (301, 302) and method != "GET"):
                     method = "GET"
@@ -325,13 +334,42 @@ class AsyncProbeWorker:
         except Exception as exc:
             return {"directive_id": spec["directive_id"], "ok": False,
                     "error": f"{type(exc).__name__}: {exc}"[:300],
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "elapsed_ms": round((elapsed_s + time.monotonic()
+                                         - started) * 1000, 3),
                     "final_method": method, "final_data": data,
-                    "url": url}
+                    "final_headers": dict(headers), "url": url}
 
-        response_headers = dict(response.headers)
+        header_pairs: list[Any] = []
+        try:
+            pairs_attr = response.headers_array
+            if callable(pairs_attr):
+                pairs_attr = pairs_attr()
+            if pairs_attr:
+                header_pairs = list(pairs_attr)
+        except Exception:
+            header_pairs = []
+        if not header_pairs:
+            try:
+                header_pairs = list((response.headers or {}).items())
+            except Exception:
+                header_pairs = []
+        # The mapping, not `dict(header_pairs)`: Playwright's pairs are
+        # `{"name", "value"}` dicts, which `dict()` turns into one bogus entry.
+        try:
+            response_headers = dict(response.headers or {})
+        except Exception:
+            response_headers = {}
+        set_cookie: list[str] = []
+        for pair in header_pairs:
+            if isinstance(pair, dict):
+                pname, pvalue = pair.get("name", ""), pair.get("value", "")
+            else:
+                pname, pvalue = pair
+            if str(pname).lower() == "set-cookie":
+                set_cookie.append(str(pvalue))
         declared_length = _content_length(response_headers)
         body: Optional[bytes] = None
+        body_error: Optional[str] = None
         # `is_streaming_body` first: an unknown length is the ordinary case
         # for chunked transfer, but a stream never ends, so buffering it
         # would hang this worker instead of merely allocating.
@@ -340,15 +378,19 @@ class AsyncProbeWorker:
         elif declared_length is None or declared_length <= _MAX_BUFFERED_BODY_BYTES:
             try:
                 body = await response.body()
-            except Exception:
+            except Exception as exc:
                 body = None
+                body_error = type(exc).__name__
         return {
             "directive_id": spec["directive_id"], "ok": True,
             "status": response.status, "headers": response_headers,
+            "set_cookie": set_cookie,
             "url": response.url, "body": body,
+            "body_error": body_error,
             "declared_length": declared_length,
-            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "elapsed_ms": round(elapsed_s * 1000, 3),
             "final_method": method, "final_data": data,
+            "final_headers": dict(headers),
         }
 
 

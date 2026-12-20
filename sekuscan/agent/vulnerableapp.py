@@ -147,14 +147,20 @@ def submitted_types(issue: dict[str, Any]) -> list[str]:
     candidates = _types_for_class(vuln_class)
     if not candidates:
         return []
+    # Only OUR prose (title/summary) may carry a legacy hint - never the
+    # proof/decisive_proof exchange, whose request/response bodies are
+    # target-controlled text. A reflected XSS whose page body happened to
+    # contain the word "stored" used to be submitted as PERSISTENT_XSS, and
+    # a boolean SQLi response saying "timed out" as ERROR_BASED.
     blob = " ".join(str(issue.get(key) or "") for key in
-                    ("title", "summary", "proof", "decisive_proof")).lower()
+                    ("title", "summary")).lower()
     variants = {str(s.get("variant") or "").lower()
                 for s in (issue.get("signals") or [])}
-    if vuln_class == "xss":
-        return ["PERSISTENT_XSS"] if ("stored" in variants or "stored" in blob) else ["REFLECTED_XSS"]
     if issue.get("variant"):
         variants.add(str(issue["variant"]).lower())
+    if vuln_class == "xss":
+        return (["PERSISTENT_XSS"] if "stored" in variants
+                else ["REFLECTED_XSS"])
     table = VARIANT_TYPES.get(vuln_class)
     if table is not None:
         out: list[str] = []

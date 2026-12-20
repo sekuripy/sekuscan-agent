@@ -344,10 +344,17 @@ class BrowserWorkerHandle:
             self._respawn()
             return WEDGED
         if isinstance(reply, dict) and "ok" in reply:
-            return reply["ok"]
+            out = reply["ok"]
+            # Tag each successful payload with this worker's generation so the
+            # parent can tell a respawn reset (a fresh BrowserSession starts
+            # its safety counter at 0) from an ordinary response.
+            if isinstance(out, dict):
+                out["_worker_respawns"] = self.respawns
+            return out
         # An executor error is a normal failed directive, not a wedge - report
         # it without killing the (healthy) child.
-        return {"__error__": (reply or {}).get("error", "unknown worker error")}
+        return {"__error__": (reply or {}).get("error", "unknown worker error"),
+                "_worker_respawns": self.respawns}
 
     def run_directive(self, directive: dict[str, Any], seq: int = 0) -> Any:
         """Return the child's observation dict, or `WEDGED`. `seq` is the

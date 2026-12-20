@@ -117,6 +117,23 @@ class TestASecretGoesOnlyWhereItBelongs(unittest.TestCase):
         get = Directive(id="d", kind="probe_http", method="GET", url="https://t.test/", body=body)
         self.assertIsNotNone(_secret_in_body_refused(self._session(True), get))
 
+    def test_an_anonymous_login_probe_keeps_its_password(self):
+        """Active session fixation submits the real login anonymously; only a
+        Host override naming another host withholds the secret."""
+        from sekuscan.agent.execute import _secret_in_body_refused
+        from sekuscan.protocol.models import SECRET_PASSWORD, Directive
+        body = "user=u&pass=%s" % SECRET_PASSWORD
+        login = Directive(id="d", kind="probe_http", method="POST",
+                          url="https://t.test/login", body=body, anonymous=True)
+        self.assertIsNone(_secret_in_body_refused(self._session(True), login))
+        for anonymous in (False, True):
+            other = Directive(id="d", kind="probe_http", method="POST",
+                              url="https://t.test/login", body=body,
+                              anonymous=anonymous,
+                              headers={"Host": "other.test"})
+            self.assertIsNotNone(
+                _secret_in_body_refused(self._session(True), other))
+
     def test_an_operator_cookie_cannot_be_captured(self):
         from unittest.mock import Mock
         from sekuscan.agent.execute import _perform_capture

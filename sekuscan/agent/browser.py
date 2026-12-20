@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from ..protocol.models import (AGENT_VERSION, CaptureRules, ConsoleEvent,
                                NetworkEvent, ScopeRules, StateSnapshot,
@@ -63,8 +63,12 @@ _MAX_BUFFERED_BODY_BYTES = 25 * 1024 * 1024  # ceiling for a response
 # field would be guessing.
 DIALOG_HOOK = """
 (() => {
+  /* Capture the native logger before the page runs: production builds often
+     replace console.log with a no-op, which would silence every in-page
+     oracle receipt (alert/confirm/prompt, taint, postMessage, pollution). */
+  const __sksLog = console.log;
   const say = (kind, value) => {
-    try { console.log('[sekuscan:' + kind + '] ' + String(value)); } catch (e) {}
+    try { __sksLog.call(console, '[sekuscan:' + kind + '] ' + String(value)); } catch (e) {}
   };
   try {
     window.alert = (m) => { say('alert', m); };
@@ -74,6 +78,19 @@ DIALOG_HOOK = """
   } catch (e) {}
 })();
 """
+
+
+def dispose_responses(responses: list) -> None:
+    """Free fetched `APIResponse` bodies held by Playwright's driver.
+
+    The driver keeps every fetched body until the response is disposed or its
+    request context closes, and the browser context lives for the whole run:
+    undisposed, 12,000 fetches of 50 KB grew the driver from 127 to 939 MiB,
+    disposed it levelled off at 244 MiB.
+    """
+    for response in responses:
+        with contextlib.suppress(Exception):
+            response.dispose()
 
 
 def dialog_hook(allow_destructive: bool = False) -> str:
@@ -317,6 +334,10 @@ class BrowserSession:
         self.preset_cookies = cookies or {}
         self.cookie_url = cookie_url
         self.secondary_headers = secondary_headers or {}
+        # The second identity's operator-supplied header values are secrets
+        # too: mask them by name for the same reason as the primary session's
+        # (a short or ubiquitous value is below `register_secret_values`).
+        redaction.register_operator_headers(self.secondary_headers)
         self.secondary_cookies = secondary_cookies or {}
         self.secondary_cookie_url = secondary_cookie_url
         # These values stay in the agent process. They are used only to create
@@ -526,15 +547,31 @@ class BrowserSession:
         proxy = self._proxy_dict()
         if proxy:
             kwargs["proxy"] = proxy
-        if self.client_cert_path and self.client_key_path and self.client_cert_origin:
-            kwargs["client_certificates"] = [{
-                "origin": self.client_cert_origin,
-                "certPath": self.client_cert_path,
-                "keyPath": self.client_key_path,
-            }]
+        certs = self._client_certificates()
+        if certs:
+            kwargs["client_certificates"] = certs
         if self.strict_egress:
             kwargs["service_workers"] = "block"
         return kwargs
+
+    def _client_certificates(self) -> Optional[list[dict[str, Any]]]:
+        """The mTLS client certificate list for any request context, or None.
+
+        Uses `getattr` so the small hand-built session doubles in tests (which
+        only implement `_proxy_dict`/`user_agent`) keep working without
+        growing every real field.
+        """
+        try:
+            if self.client_cert_path and self.client_key_path and self.client_cert_origin:
+                return [{
+                    "origin": self.client_cert_origin,
+                    "certPath": self.client_cert_path,
+                    "keyPath": self.client_key_path,
+                }]
+        except AttributeError:
+            # A hand-built session double that has no mTLS fields.
+            return None
+        return None
 
     def async_worker_kwargs(self) -> dict[str, Any]:
         """The ONE place the concurrent-probe transport's policy is derived
@@ -658,6 +695,9 @@ class BrowserSession:
                 secondary_kwargs["proxy"] = proxy
             if self.user_agent:
                 secondary_kwargs["user_agent"] = self.user_agent
+            certs = self._client_certificates()
+            if certs:
+                secondary_kwargs["client_certificates"] = certs
             if self.secondary_cookies and self.secondary_cookie_url:
                 from urllib.parse import urlparse
 
@@ -1106,6 +1146,9 @@ class BrowserSession:
                     kwargs["proxy"] = proxy
                 if self.user_agent:
                     kwargs["user_agent"] = self.user_agent
+                certs = self._client_certificates()
+                if certs:
+                    kwargs["client_certificates"] = certs
                 self._secondary_request = self._pw.request.new_context(**kwargs)
             fields = self._login_fields(
                 self.secondary_login_fields or "",
@@ -1147,6 +1190,17 @@ class BrowserSession:
                         self.secondary_login_error)
             return False
 
+    def _secondary_login_url_allowed(self, url: str) -> bool:
+        """Whether a secondary rendered-form login may navigate/submit there."""
+        if not self.scope_origins:
+            return True
+        from ..protocol import scoping
+        return bool(scoping.decide(
+            url, self.scope_origins,
+            deny_substrings=self.deny_substrings,
+            allow_subdomains=self.allow_subdomains,
+            max_depth=self.max_depth).allowed)
+
     def login_secondary(self, login_url: str) -> bool:
         """Log the optional second identity in an isolated browser context.
 
@@ -1179,6 +1233,10 @@ class BrowserSession:
             page.set_default_timeout(self.timeout_ms)
             page.set_default_navigation_timeout(self.timeout_ms)
             page.goto(login_url, wait_until="domcontentloaded")
+            landing_url = str(getattr(page, "url", "") or login_url)
+            if not self._secondary_login_url_allowed(landing_url):
+                raise ValueError(
+                    "secondary login landed outside the agreed scope")
 
             password = page.locator("input[type='password']").first
             if password.count() == 0:
@@ -1189,6 +1247,22 @@ class BrowserSession:
             if form.count() == 0:
                 raise ValueError("secondary login form is missing")
 
+            # The second identity's password must never be typed into a form
+            # whose resolved action points out of scope or outside the
+            # credential origins, even if the login page itself was in scope.
+            try:
+                raw_action = form.get_attribute("action")
+            except Exception:
+                raw_action = None
+            form_action = (urljoin(landing_url, raw_action or landing_url)
+                           if isinstance(raw_action, str)
+                           else landing_url)
+            if not self._secondary_login_url_allowed(form_action):
+                raise ValueError(
+                    "secondary login form action is outside the agreed scope")
+            if not self.credentials_allowed(form_action):
+                raise ValueError(
+                    "secondary login form action is outside credential origins")
             username = _secondary_username_locator(form, password)
             if username is None:
                 raise ValueError("no unambiguous username field on secondary login form")
@@ -1232,13 +1306,19 @@ class BrowserSession:
             self.secondary_cookies = {
                 c["name"]: c["value"] for c in (state.get("cookies") or [])
                 if c.get("name")}
-            self._secondary_request = self._pw.request.new_context(
-                ignore_https_errors=self.api_ignore_https_errors,
-                user_agent=self.user_agent,
+            secondary_request_kwargs: dict[str, Any] = {
+                "ignore_https_errors": self.api_ignore_https_errors,
+                "user_agent": self.user_agent,
                 # `secondary_headers` are NOT set here: `_probe_http` adds them
                 # per request (see there), so a redirect hop can drop them.
-                proxy=self._proxy_dict(),
-                storage_state=state) if self._pw else None
+                "proxy": self._proxy_dict(),
+                "storage_state": state,
+            }
+            certs = self._client_certificates()
+            if certs:
+                secondary_request_kwargs["client_certificates"] = certs
+            self._secondary_request = self._pw.request.new_context(
+                **secondary_request_kwargs) if self._pw else None
             if self._secondary_request is None:
                 raise ValueError("secondary request context could not be created")
             context.close()
@@ -1363,6 +1443,14 @@ class BrowserSession:
         return None
 
     def _fulfill_contained(self, route: Any, request: Any, sent: dict) -> None:
+        fetched: list = []
+        try:
+            self._fulfill_contained_hops(route, request, sent, fetched)
+        finally:
+            dispose_responses(fetched)
+
+    def _fulfill_contained_hops(self, route: Any, request: Any, sent: dict,
+                                fetched: list) -> None:
         """Send a request that carries the operator's headers, other than a
         GET navigation, without letting a redirect take them anywhere.
 
@@ -1391,6 +1479,7 @@ class BrowserSession:
             for _ in range(self.MAX_NAV_REDIRECTS):
                 response = route.fetch(url=url, method=method, headers=hdrs,
                                        post_data=body, max_redirects=0)
+                fetched.append(response)
                 location = (response.headers or {}).get("location")
                 if response.status not in self.REDIRECT_STATUSES or not location:
                     break
@@ -1534,6 +1623,8 @@ class BrowserSession:
                             return
                     offscope = (self._offscope_hop(first, url)
                                 if first is not None else None)
+                    if first is not None:
+                        dispose_responses([first])
                     if offscope:
                         # The redirect was discovered by our own pre-flight
                         # before Chromium received the response, so no
@@ -2022,10 +2113,16 @@ class BrowserSession:
                 pass
             self._anon_request = None
         if self._anon_request is None:
+            anon_kwargs: dict[str, Any] = {
+                "ignore_https_errors": self.api_ignore_https_errors,
+                "user_agent": self.user_agent,
+                "proxy": self._proxy_dict(),
+            }
+            certs = self._client_certificates()
+            if certs:
+                anon_kwargs["client_certificates"] = certs
             self._anon_request = self._pw.request.new_context(
-                ignore_https_errors=self.api_ignore_https_errors,
-                user_agent=self.user_agent,
-                proxy=self._proxy_dict()) if self._pw else None
+                **anon_kwargs) if self._pw else None
         return self._anon_request
 
     def _anon_carries_cookies(self) -> bool:
@@ -2185,7 +2282,7 @@ def _request_body_details(request: Any, limit: int, *,
     data = _safe(lambda: request.post_data, None)
     if not data:
         return None, None, False, None
-    redacted = redact_text(data, limit)
+    redacted = redact_text(redaction.redact_secret_fields(data), limit)
     # Raw length alone is not a truncation test: redaction can shrink or
     # expand a body before the sample limit is applied.
     return redacted, len(data), len(redacted) >= limit and len(data) > limit, None

@@ -33,7 +33,7 @@ PROTOCOL_VERSION = "0.1"
 #:
 #: `bin/sekuscan-agent-export` reads this line to stamp the published wheel,
 #: so keep it a plain string literal on one line.
-VERSION = "0.2.24"
+VERSION = "0.2.25"
 
 #: What the agent reports on the wire and what the published wheel is
 #: numbered. Same release, same number.
@@ -162,6 +162,11 @@ class AgentCapabilities(BaseModel):
     can_probe_http: bool = True
     can_screenshot: bool = True
     secondary_session: bool = False
+    # The machine the agent runs on: how many CPUs it may use and how much
+    # memory it has. A slow run is usually a small host; this lets the
+    # report say so instead of someone guessing.
+    cpus: Optional[int] = None
+    memory_mb: Optional[int] = None
 
 
 # A directive value equal to this is not a value: it is an instruction to the

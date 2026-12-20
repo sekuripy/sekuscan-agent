@@ -17,6 +17,7 @@ send observation -> receive directive -> execute -> observe.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import itertools
 import json
@@ -453,10 +454,14 @@ def _bypassed(host: str, bypass: Optional[str]) -> bool:
     return False
 
 
+_LAST_DETACHED_ENGINE_RELAY: Any = None
+
+
 def _engine_link(engine: str, proxy_server: Optional[str],
                  proxy_username: Optional[str], proxy_password: Optional[str],
                  proxy_auth_scheme: str, proxy_bypass: Optional[str],
-                 ca_cert: Optional[str]) -> dict:
+                 ca_cert: Optional[str],
+                 owner: Optional[list[Any]] = None) -> dict:
     """How the agent reaches the ENGINE from inside a corporate network.
 
     The engine is one HTTPS origin answering short POSTs. It follows the
@@ -479,6 +484,21 @@ def _engine_link(engine: str, proxy_server: Optional[str],
         relay = relaymod.Relay(spec, ScopeRules(origins=[urlunsplit(
             (parts.scheme, parts.netloc, "", "", ""))]))
         relay_host, relay_port = relay.start()
+        if owner is not None:
+            owner.append(relay)
+        else:
+            # Direct callers have no owning run to return the handle to; stop
+            # the previous detached link when a new one is built so repeated
+            # embedded calls do not leak listeners. `run_agent` passes
+            # `owner` and stops its own in a finally block.
+            global _LAST_DETACHED_ENGINE_RELAY
+            previous = _LAST_DETACHED_ENGINE_RELAY
+            _LAST_DETACHED_ENGINE_RELAY = relay
+            if previous is not None and previous is not relay:
+                try:
+                    previous.stop()
+                except Exception:
+                    pass
         link["proxy"] = "http://%s:%d" % (relay_host, relay_port)
         return link
     proxy = urlsplit(proxy_server)
@@ -609,9 +629,17 @@ def with_ports(target: str, scope: list[str], ports: list[int]) -> list[str]:
 
     if not ports:
         return scope
-    base = list(scope) or [target]
+    base = list(scope) or [default_scope(target) or target]
     hosts = dict.fromkeys(urlparse(o if "://" in o else "//" + o).hostname for o in base)
-    return base + ["%s:%d" % (h, p) for h in hosts if h for p in ports]
+    out = list(base)
+    for host in hosts:
+        if not host:
+            continue
+        # `urlparse(...).hostname` strips IPv6 brackets; without re-bracketing
+        # `::1:9000` parses to nothing and the port is silently not scanned.
+        rendered = "[%s]" % host if ":" in host else host
+        out.extend("%s:%d" % (rendered, port) for port in ports)
+    return out
 
 
 #: How long past `--max-seconds` the agent waits for the engine to stop first.
@@ -639,6 +667,56 @@ MAX_SECONDS_GRACE_S = 30
 #: against 3): a dying host still answers the occasional request, so the
 #: signal is a RATE, not a streak.
 UNRESPONSIVE_WINDOW = 50
+
+
+class _TraceLog:
+    """`agent-trace.json`'s entries, written to disk as they happen.
+
+    The trace used to be a list held until the run ended: one long scan made
+    330,000 entries and the agent's Python process grew to 1.3 GB.
+    Entries now go to `<path>.part` one JSON line at a time; only the last
+    `UNRESPONSIVE_WINDOW` probe verdicts, which the run reads while it goes,
+    stay in memory. `write()` assembles the same JSON document as before.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.part = path + ".part"
+        self._lock = threading.Lock()
+        self._fh = open(self.part, "w", encoding="utf-8")
+        _restrict(self.part, 0o600)
+        self.recent: collections.deque = collections.deque(maxlen=UNRESPONSIVE_WINDOW)
+
+    def append(self, entry: dict) -> None:
+        line = json.dumps(entry, separators=(",", ":"), default=str)
+        with self._lock:
+            self._fh.write(line + "\n")
+            if entry.get("probe_ok") is not None:
+                self.recent.append(entry)
+
+    def extend(self, entries: Any) -> None:
+        for entry in entries:
+            self.append(entry)
+
+    def write(self, header: dict) -> None:
+        """`header` plus `"trace": [every entry]`, as one JSON object."""
+        with self._lock:
+            self._fh.flush()
+            with open(self.path, "w", encoding="utf-8") as out, \
+                    open(self.part, encoding="utf-8") as part:
+                out.write(json.dumps(header, separators=(",", ":"),
+                                     default=str)[:-1]
+                          + ("," if header else "") + '"trace":[')
+                for i, line in enumerate(part):
+                    out.write(("," if i else "") + line.rstrip("\n"))
+                out.write("]}")
+            _restrict(self.path, 0o600)
+
+    def close(self) -> None:
+        with self._lock:
+            self._fh.close()
+            with contextlib.suppress(OSError):
+                os.remove(self.part)
 UNRESPONSIVE_SHARE = 0.8
 
 #: Consecutive no-response probes to ONE endpoint before the agent stops
@@ -817,6 +895,33 @@ def run_agent(*args: Any, **kwargs: Any) -> int:
     finally:
         if early is not None:
             early.stop()
+
+
+def _host_resources() -> tuple[Optional[int], Optional[int]]:
+    """CPUs this process may use and the memory it has, in MiB.
+
+    A container's own memory limit wins over the machine's RAM when lower.
+    """
+    try:
+        cpus: Optional[int] = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count()
+    mem: Optional[int] = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem = int(line.split()[1]) // 1024
+                    break
+    except (OSError, ValueError):
+        pass
+    try:
+        limit = pathlib.Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if limit.isdigit():
+            mem = min(mem or 1 << 62, int(limit) // (1024 * 1024))
+    except OSError:
+        pass
+    return cpus, mem
 
 
 def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
@@ -1002,10 +1107,26 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                           secondary_bearer, auth_file)
     _say(quiet, f"session: {auth.describe()}")
 
+    _owned_relays: list[Any] = []
     client = EngineClient(engine, api_key, **_engine_timeout_kw(engine_timeout),
                           **_engine_link(engine, proxy_server, proxy_username,
                                          proxy_password, proxy_auth_scheme,
-                                         proxy_bypass, ca_cert))
+                                         proxy_bypass, ca_cert,
+                                         owner=_owned_relays))
+
+    def _close_client() -> None:
+        nonlocal client
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+            client = None
+        while _owned_relays:
+            try:
+                _owned_relays.pop().stop()
+            except Exception:
+                pass
     try:
         health = client.health()
         version = " ".join(str(v) for v in (
@@ -1014,6 +1135,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         _say(quiet, ("engine ok: " + version) if version else "engine ok")
     except Exception as exc:
         print(f"error: cannot reach engine at {engine}: {exc}", file=sys.stderr)
+        _close_client()
         return 2
     if mailbox:
         from .mailbox import MailRelay
@@ -1021,6 +1143,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         if not client.mail_relay.reachable():
             print(f"error: cannot read the mailbox at {mailbox}: {client.mail_relay.error}",
                   file=sys.stderr)
+            _close_client()
             return 2
         _say(quiet, f"mailbox ok: mail for {mailbox_address} is relayed to the engine")
 
@@ -1061,6 +1184,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                   mfa_code=(SECRET_MFA_CODE if auth.mfa_code
                                             else None))
 
+    host_cpus, host_memory_mb = _host_resources()
     try:
         run = client.create_run(RunCreateRequest(
             target=target, scope=scope or [default_scope(target)],
@@ -1097,12 +1221,14 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             agent_version=AGENT_VERSION,
             capabilities=AgentCapabilities(
                 headless=not headful, browser=browser,
+                cpus=host_cpus, memory_mb=host_memory_mb,
                 secondary_session=bool(secondary.cookies or secondary.headers
                                        or secondary.bearer or secondary.has_form_login
                                        or secondary.has_form_fields_login)),
         ))
     except (EngineError, ValidationError) as exc:
         print(f"error: run creation failed: {exc}", file=sys.stderr)
+        _close_client()
         return 2
 
     _say(quiet, f"run {run.run_id} :: target={target} "
@@ -1124,11 +1250,13 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     if scope_problem:
         print(f"error: {scope_problem}; refusing rather than trusting it",
               file=sys.stderr)
+        _close_client()
         return 2
     guard = ScopeGuard(run.scope, operator_deny=deny or [])
     if not guard.allowed(target):
         print(f"error: target {target} is not inside the agreed scope "
               f"{run.scope.origins}", file=sys.stderr)
+        _close_client()
         return 2
     # Built from this process's own local arguments, never from anything `run`
     # (the engine's response) says: the agent keeps its own copy of the risk
@@ -1235,7 +1363,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     )
     session: Optional[BrowserSession] = None
     browser_sandboxed: Optional[bool] = None
-    trace: list[dict] = []
+    trace = _TraceLog(os.path.join(out, "agent-trace.json"))
     breaker = EndpointBreaker()
     # Started lazily on the first batch response (`len(resp.directives) > 1`):
     # a run that never receives a batch never creates this - no extra thread,
@@ -1272,8 +1400,36 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     inflight: Optional[Future] = None
     held: list[StepResponse] = []
     _iso_incidents = 0
+    _iso_safety_reported = 0
+    _iso_safety_generation = 0
     _iso_egress: list[dict[str, Any]] = []   # child's egress ledger, drained
     #                                           per directive across the pipe
+
+    def _absorb_iso_safety(payload: dict[str, Any]) -> None:
+        """Accumulate child safety incidents across a respawn.
+
+        The child's `safety_incidents` is absolute for its current
+        BrowserSession; a respawn resets it to 0. Assigning it directly made
+        the run-level `--max-safety-incidents` breaker restart from zero after
+        every wedge. Use the worker generation (`_worker_respawns`) to know
+        when the counter reset, adding the new child's count from zero.
+        """
+        nonlocal _iso_incidents, _iso_safety_reported, _iso_safety_generation
+        try:
+            reported = int(payload.get("safety_incidents") or 0)
+        except (TypeError, ValueError):
+            reported = 0
+        try:
+            generation = int(payload.get("_worker_respawns") or
+                             _iso_safety_generation)
+        except (TypeError, ValueError):
+            generation = _iso_safety_generation
+        if generation != _iso_safety_generation:
+            _iso_safety_generation = generation
+            _iso_incidents += max(0, reported)
+        else:
+            _iso_incidents += max(0, reported - _iso_safety_reported)
+        _iso_safety_reported = reported
 
     def _incidents() -> int:
         # Reads whichever counter is live for this run. When isolated,
@@ -1306,13 +1462,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         except Exception:
             pass
         try:
-            path = os.path.join(out, "agent-trace.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump({"target": target, "profile": profile,
-                           "stop_reason": message, "steps": steps,
-                           "trace": list(trace), "browser_sandbox": None,
-                           "egress": []}, fh, separators=(",", ":"), default=str)
-            _restrict(path, 0o600)
+            trace.write({"target": target, "profile": profile,
+                         "stop_reason": message, "steps": steps,
+                         "browser_sandbox": None, "egress": []})
         except Exception:
             pass
 
@@ -1324,7 +1476,10 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         hard_deadline=(_ProgressWatchdog._clock() + max_seconds + hard_s
                        - (time.monotonic() - run_started)
                        if max_seconds else None),
-        on_hard=_hard_stop).start()
+        # A stall is just as unrecoverable as the hard deadline - wire the
+        # same best-effort kill-browser/trace/reason hook so a wedged run
+        # leaves evidence instead of exiting with no trace and no report.
+        on_hard=_hard_stop, on_stall=_hard_stop).start()
 
     try:
         if isolated:
@@ -1453,7 +1608,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             # came back, not once in the two and a half minutes after the
             # agent exited - but it ends the engagement with a NAMED reason
             # the report carries, instead of silence that scores like clean.
-            dead, weighed = _unresponsive_share(trace)
+            dead, weighed = _unresponsive_share(trace.recent)
             if (weighed >= UNRESPONSIVE_WINDOW
                     and dead >= weighed * UNRESPONSIVE_SHARE):
                 stop_reason = ("target stopped responding: %d of the last %d "
@@ -1551,11 +1706,29 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                       "%ds; child respawned"
                                       % PER_DIRECTIVE_CAP_S),
                                 detail={"timeout_s": PER_DIRECTIVE_CAP_S}))
+                    elif isinstance(bp, dict) and "__error__" in bp:
+                        error = ("browser-worker-error: %s"
+                                 % bp.get("__error__"))[:300]
+                        log.warning("batch of %d directives failed in the "
+                                    "isolated browser: %s",
+                                    len(directives), error)
+                        items = [
+                            BatchedResult(
+                                action_result=ActionResult(
+                                    directive_id=getattr(d, "id", None),
+                                    ok=False, kind=getattr(d, "kind", "probe_http"),
+                                    error=error),
+                                probe=None)
+                            for d in directives]
+                        obs = Observation(
+                            seq=steps, phase_hint=progress.phase, state=None,
+                            action_result=items[0].action_result, batch=items)
                     else:
                         obs = rebuild_batch_observation(bp)
                         artifacts.extend(bp.get("artifacts") or [])
                         trace.extend(bp.get("trace") or [])
-                        _iso_incidents = bp.get("safety_incidents", _iso_incidents)
+                        if "safety_incidents" in bp:
+                            _absorb_iso_safety(bp)
                         _iso_egress.extend(bp.get("egress") or [])
                 else:
                     if async_worker is None:
@@ -1630,12 +1803,27 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                     console: list[Any] = []
                     _say(quiet, "       wedged: browser killed + respawned "
                                 "after %ds" % PER_DIRECTIVE_CAP_S)
+                elif isinstance(payload, dict) and "__error__" in payload:
+                    error = ("browser-worker-error: %s"
+                             % payload.get("__error__"))[:300]
+                    log.warning("directive %s (%s) failed in the isolated "
+                                "browser: %s", directive.id, directive.kind,
+                                error)
+                    outcome = Outcome(
+                        action_result=ActionResult(
+                            directive_id=getattr(directive, "id", None),
+                            ok=False, kind=directive.kind, error=error,
+                            detail={"url": getattr(directive, "url", None)}),
+                        load_error=error, capture_state=False)
+                    state = None
+                    network = []
+                    console = []
                 else:
                     outcome = rebuild_outcome(payload["outcome"])
                     state = rebuild_state(payload["state"])
                     network = rebuild_network(payload["network"])
                     console = rebuild_console(payload["console"])
-                    _iso_incidents = payload["safety_incidents"]
+                    _absorb_iso_safety(payload)
                     _iso_egress.extend(payload.get("egress") or [])
             else:
                 try:
@@ -1712,23 +1900,30 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         stop_reason = f"agent-error: {type(exc).__name__}: {exc}"[:200]
         log.exception("agent loop failed; finalizing a partial report")
     finally:
-        # Stop the no-progress watchdog first, before the slow teardown. It is
-        # a daemon thread that would otherwise keep measuring "no progress"
-        # through completion, report build, PDF render and webhook delivery -
-        # none of which call `beat()` - and its action on a stall is
-        # `os._exit()`, which would kill a finished scan and lose the report.
-        # In an embedding process a stale watchdog could also outlive the run
-        # and exit the host process.
-        if watchdog is not None:
-            watchdog.stop()
-        # never `complete` beside a step still in flight
-        if inflight is not None:
-            try:
-                inflight.result()
-            except Exception:                          # noqa: BLE001
-                log.warning("pipelined step failed at shutdown", exc_info=True)
-        if pipe_pool is not None:
-            pipe_pool.shutdown(wait=False)
+        # Wait for an in-flight pipelined step BEFORE stopping the watchdogs:
+        # it can sit in `_call_with_retry` for hours against a hung engine,
+        # and `--max-seconds` must still be able to terminate the process.
+        try:
+            # never `complete` beside a step still in flight
+            if inflight is not None:
+                try:
+                    inflight.result()
+                except Exception:                      # noqa: BLE001
+                    log.warning("pipelined step failed at shutdown",
+                                exc_info=True)
+            if pipe_pool is not None:
+                pipe_pool.shutdown(wait=False)
+        finally:
+            # Stop the no-progress watchdog once the step loop is quiescent,
+            # before the slow teardown. It is a daemon thread that would
+            # otherwise keep measuring "no progress" through completion,
+            # report build, PDF render and webhook delivery - none of which
+            # call `beat()` - and its action on a stall is `os._exit()`,
+            # which would kill a finished scan and lose the report. In an
+            # embedding process a stale watchdog could also outlive the run
+            # and exit the host process.
+            if watchdog is not None:
+                watchdog.stop()
         # Attempted unconditionally, including after Ctrl-C: in an embedding
         # process (`run_agent()` is a function) the browser would otherwise
         # survive the run that started it. A teardown that raises must not
@@ -1760,6 +1955,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                 artifacts=[os.path.relpath(a, out) for a in artifacts])
     except EngineError as exc:
         print(f"error: completion failed: {exc}", file=sys.stderr)
+        _close_client()
         return 3
 
     try:
@@ -1769,6 +1965,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             client.fetch_text, f"/v1/runs/{done.run_id}/report.html")
     except EngineError as exc:
         print(f"error: report download failed: {exc}", file=sys.stderr)
+        _close_client()
         return 3
     paths = {
         "report.json": os.path.join(out, "report.json"),
@@ -1795,6 +1992,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
               "       (also report.html and report.sarif)."
               % (out, exc.strerror or exc, engine.rstrip("/"), done.run_id),
               file=sys.stderr)
+        _close_client()
         return 3
     if pdf:
         paths["report.pdf"] = os.path.join(out, "report.pdf")
@@ -1811,12 +2009,10 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     # `_iso_egress`. The safety-incident count travels the same way, via
     # `_incidents()`.
     egress = session.drain_egress() if not isolated else _iso_egress
-    with open(paths["agent-trace.json"], "w", encoding="utf-8") as fh:
-        json.dump({"run_id": done.run_id, "target": target, "profile": profile,
-                   "stop_reason": stop_reason, "steps": steps, "trace": trace,
-                   "browser_sandbox": browser_sandboxed, "egress": egress},
-                  fh, separators=(",", ":"), default=str)
-    _restrict(paths["agent-trace.json"], 0o600)
+    trace.write({"run_id": done.run_id, "target": target, "profile": profile,
+                 "stop_reason": stop_reason, "steps": steps,
+                 "browser_sandbox": browser_sandboxed, "egress": egress})
+    trace.close()
 
     report = json.loads(report_json)
     # SARIF as its own file, because that is the form consumers want:
@@ -1892,7 +2088,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             "by_severity": by_sev,
             "coverage_status": cov.get("status"),
         }, quiet=quiet, fmt=webhook_format)
-    client.close()
+    _close_client()
 
     diff = ci.diff_against(report, baseline)
     if diff is not None:
@@ -2502,10 +2698,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         return ci.EXIT_USAGE
     if args.command == "selftest":
         from . import selftest
-        with EngineClient(args.engine, api_key, **_engine_link(
-                args.engine, args.proxy_server, args.proxy_username, args.proxy_password,
-                args.proxy_auth_scheme, args.proxy_bypass, args.ca_cert)) as client:
-            return selftest.run(client, args.engine, args.browser, args.browser_sandbox)
+        if not _engine_url_is_safe(args.engine):
+            print("error: --engine must be https:// (plain http only to loopback)",
+                  file=sys.stderr)
+            return ci.EXIT_USAGE
+        _relays: list[Any] = []
+        try:
+            with EngineClient(args.engine, api_key, **_engine_link(
+                    args.engine, args.proxy_server, args.proxy_username, args.proxy_password,
+                    args.proxy_auth_scheme, args.proxy_bypass, args.ca_cert,
+                    owner=_relays)) as client:
+                return selftest.run(client, args.engine, args.browser, args.browser_sandbox)
+        finally:
+            while _relays:
+                try:
+                    _relays.pop().stop()
+                except Exception:
+                    pass
     if args.command == "stop":
         return stop_run_cli(engine=args.engine, api_key=api_key, run_id=args.run_id,
                             reason=args.reason, engine_timeout=args.engine_timeout)

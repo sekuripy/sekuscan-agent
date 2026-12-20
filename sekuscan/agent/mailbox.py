@@ -39,6 +39,7 @@ class MailRelay:
         self.pattern = address_pattern(address)
         self.root: Optional[str] = None
         self.known: Optional[set[str]] = None   # None until the first listing
+        self.baseline_created: Optional[str] = None
         self.pending: list[MailMessage] = []
         self.error: Optional[str] = None
         self._http = httpx.Client(timeout=TIMEOUT_S, follow_redirects=False)
@@ -54,11 +55,53 @@ class MailRelay:
             return None
 
     def _listing(self) -> Optional[list[dict[str, Any]]]:
+        """List messages, newest first, paging through the API when it says
+        there are more than one page worth. A single `limit=50` baseline
+        leaked older backlog mail as "new" whenever new messages pushed the
+        backlog into the top 50 window."""
         for root in ([self.root] if self.root else ROOTS):
-            data = self._get("%s/messages?limit=%d" % (root, MAX_LISTED))
-            if isinstance(data, dict):
-                self.root = root
-                return [m for m in data.get("messages") or [] if isinstance(m, dict)]
+            data = self._get("%s/messages?limit=%d&start=0"
+                             % (root, MAX_LISTED))
+            if not isinstance(data, dict):
+                continue
+            self.root = root
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            page = data
+            start = 0
+            pages = 0
+            while isinstance(page, dict) and pages < 100:
+                pages += 1
+                messages = [m for m in page.get("messages") or []
+                            if isinstance(m, dict)]
+                added = 0
+                for message in messages:
+                    mid = str(message.get("ID") or "")
+                    if mid and mid in seen:
+                        continue
+                    if mid:
+                        seen.add(mid)
+                    out.append(message)
+                    added += 1
+                total = page.get("total")
+                if not messages:
+                    break
+                # Newest first: once a page reaches mail the baseline already
+                # holds, every older page is known too - stop paging.
+                if self.known and any(str(m.get("ID") or "") in self.known
+                                      for m in messages):
+                    break
+                if isinstance(total, int) and (len(out) >= total
+                                               or start + len(messages) >= total):
+                    break
+                if added == 0:
+                    break
+                if not isinstance(total, int) and len(messages) < MAX_LISTED:
+                    break
+                start += len(messages)
+                page = self._get("%s/messages?limit=%d&start=%d"
+                                 % (root, MAX_LISTED, start))
+            return out
         return None
 
     def reachable(self) -> bool:
@@ -67,6 +110,9 @@ class MailRelay:
         if listing is None:
             return False
         self.known = {str(m.get("ID")) for m in listing}
+        created = [str(m.get("Created") or "") for m in listing]
+        created = [stamp for stamp in created if stamp]
+        self.baseline_created = max(created) if created else None
         return True
 
     def _recipients(self, message: dict[str, Any]) -> list[str]:
@@ -83,6 +129,13 @@ class MailRelay:
         for summary in reversed(listing):           # oldest first
             mid = str(summary.get("ID") or "")
             if not mid or mid in self.known:
+                continue
+            created = str(summary.get("Created") or "")
+            if (self.baseline_created and created
+                    and created < self.baseline_created):
+                # An old backlog message that shifted into a newer page after
+                # our baseline: never relay pre-scan mail.
+                self.known.add(mid)
                 continue
             self.known.add(mid)
             to = [a for a in self._recipients(summary) if self.pattern.match(a)]

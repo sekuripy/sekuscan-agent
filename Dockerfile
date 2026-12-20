@@ -1,6 +1,6 @@
 # SekuScan agent image, for linux/amd64 and linux/arm64. The base is the
 # Playwright release in requirements.lock, pinned by digest.
-FROM mcr.microsoft.com/playwright/python:v1.66.0-noble@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0
+FROM mcr.microsoft.com/playwright/python:v1.66.1-noble@sha256:1d5f6a9023d01cfbde83df74ac04bd7993bdde2ca3533ae78d1d06db8a2bc9f2
 
 COPY . /src
 # The image has no venv module; its own Playwright is in the system Python.

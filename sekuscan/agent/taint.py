@@ -19,6 +19,11 @@ from __future__ import annotations
 PAGE_HOOKS = r"""
 (() => {
   const CAP = %(cap)d;
+  /* Native references captured before page scripts run. Pages routinely
+     replace console.log (and occasionally JSON.stringify); calling the
+     originals keeps every oracle receipt visible to the engine. */
+  const __sksLog = console.log;
+  const __sksStringify = JSON.stringify;
   const MIN = 6;          /* minimum value length */
   const STRUCTURED_MIN = 8; /* minimum decoded parameter value length */
   let reported = 0;
@@ -26,7 +31,7 @@ PAGE_HOOKS = r"""
   const say = (payload) => {
     if (reported >= CAP) { return; }
     reported += 1;
-    try { console.log('[sekuscan:taint] ' + JSON.stringify(payload)); } catch (e) {}
+    try { __sksLog.call(console, '[sekuscan:taint] ' + __sksStringify(payload)); } catch (e) {}
   };
 
   /* Query-string object-key observation. If the page URL carries a
@@ -49,7 +54,7 @@ PAGE_HOOKS = r"""
       if (actual !== undefined && String(actual) === expected) {
         pollutionReported = true;
         try {
-          console.log('[sekuscan:pollution] ' + JSON.stringify({
+          __sksLog.call(console, '[sekuscan:pollution] ' + __sksStringify({
             marker: marker, value: expected, technique: technique,
             url: String(location.href).slice(0, 300)}));
         } catch (e) {}
@@ -71,7 +76,7 @@ PAGE_HOOKS = r"""
      (`addEventListener` and the `on*` property) and each report names the
      element and the event. */
   const sayHandler = (payload) => {
-    try { console.log('[sekuscan:handler] ' + JSON.stringify(payload)); } catch (e) {}
+    try { __sksLog.call(console, '[sekuscan:handler] ' + __sksStringify(payload)); } catch (e) {}
   };
   const elementRef = (el) => {
     try {
@@ -142,7 +147,7 @@ PAGE_HOOKS = r"""
      `targetOrigin === '*'`, and an inbound 'message' listener whose
      function text contains neither `.origin` nor `.source`. */
   const sayMessaging = (payload) => {
-    try { console.log('[sekuscan:postmessage] ' + JSON.stringify(payload)); } catch (e) {}
+    try { __sksLog.call(console, '[sekuscan:postmessage] ' + __sksStringify(payload)); } catch (e) {}
   };
 
   /* What was sent is described, not captured: the message's type, its key

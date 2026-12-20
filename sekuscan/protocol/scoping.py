@@ -298,8 +298,22 @@ def _decide_uncached(url: Optional[str], origins: Iterable[str],
     # work; and with no deny rules configured the views are never consulted.
     if deny_substrings:
         low = url.lower()
-        deny_views = ({low, unquote(low), unquote(unquote(low))}
-                      if "%" in low else (low,))
+        deny_views = {low, unquote(low), unquote(unquote(low))}
+        # Dot/slash spellings that a backend resolves before routing are the
+        # same denial surface: `/admin/./delete`, `/admin/%2e/delete` and
+        # `/admin/%2e%2e/admin/delete` must not step around a multi-segment
+        # deny rule that matches the normalised path. `_norm_paths` already
+        # yields every reading containment considers (including encoded
+        # separators); rebuild the full URL so a deny that includes a query
+        # string is checked against the normalised path too.
+        raw_path = parsed.path or ""
+        raw_low_path = raw_path.lower()
+        for target in _norm_paths(raw_path):
+            if target.lower() == raw_low_path:
+                continue
+            normalised = urlunparse(parsed._replace(path=target)).lower()
+            deny_views.update((normalised, unquote(normalised),
+                               unquote(unquote(normalised))))
         for deny in deny_substrings:
             needle = str(deny).lower() if deny else ""
             if needle and any(needle in view for view in deny_views):

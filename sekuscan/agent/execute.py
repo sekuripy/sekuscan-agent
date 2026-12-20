@@ -31,9 +31,10 @@ from ..protocol import grpcweb
 from . import relay as relaymod
 from . import settle
 from .bodies import decode_body, is_streaming_body
-from .browser import BrowserSession
+from .browser import BrowserSession, dispose_responses
 from .redaction import (SECRET_REDACTED, redact_cookie_header,
-                        redact_headers, redact_text)
+                        redact_headers, redact_secret_fields, redact_text,
+                        register_secret_field)
 from . import pacing, transient
 from .scope import ScopeGuard
 
@@ -86,6 +87,12 @@ def resolve_secret(value: str) -> str:
 _SECRET_HANDLE_RE = re.compile(r"\x00sekuscan-secret:([A-Za-z0-9_-]+)\x00")
 _ESCAPED_SECRET_HANDLE_RE = re.compile(
     r"\\u0000sekuscan-secret:([A-Za-z0-9_-]+)\\u0000")
+
+
+def _has_capture_placeholder(body: Optional[str]) -> bool:
+    text = body or ""
+    return bool(text) and (CAPTURE_PLACEHOLDER in text
+                           or quote(CAPTURE_PLACEHOLDER, safe="") in text)
 
 
 def _has_secret_handle(body: Optional[str]) -> bool:
@@ -203,21 +210,33 @@ def resolve_captured_url(url: str, captured: str) -> str:
                .replace(CAPTURE_PLACEHOLDER, escaped))
 
 
-def _strip_credentials(session: Any, headers: dict[str, Any]) -> None:
+def _strip_credentials(session: Any, headers: dict[str, Any],
+                       captured: str = "") -> None:
     """Drop the operator's session headers and any Cookie override from
     `headers`, in place. Used on a redirect hop whose origin is in scope but
     not in `credential_origins`, so a redirect from the credential origin
     cannot carry Authorization/Cookie to a sibling in-scope host.
+
+    Directive-supplied credential headers are dropped too: a header added by
+    the directive itself (e.g. `Authorization: Bearer <capture placeholder>`,
+    resolved locally) is not in `session.extra_headers` and used to survive the
+    hop verbatim.
     """
     drop = {h.lower() for h in (getattr(session, "extra_headers", None) or {})}
     drop |= {h.lower() for h in (getattr(session, "secondary_headers", None) or {})}
-    drop.add("cookie")
-    for name in [n for n in headers if n.lower() in drop]:
+    drop |= {"cookie", "authorization", "proxy-authorization"}
+    for name in [n for n in headers
+                 if n.lower() in drop
+                 or (captured and captured in str(headers.get(n) or ""))
+                 or CAPTURE_PLACEHOLDER in str(headers.get(n) or "")]:
         del headers[name]
 
 
 def _perform_capture(request_context: Any, capture_from: Any,
-                     guard: ScopeGuard, operator_cookies: Optional[dict] = None) -> Any:
+                     guard: ScopeGuard, operator_cookies: Optional[dict] = None,
+                     credential_check: Optional[Any] = None,
+                     ignore_https_errors: Optional[bool] = None,
+                     fetched: Optional[list] = None) -> Any:
     """Fetch `capture_from.url`, return its own regex match - or an
     `Outcome` describing why it could not, for the caller to return as-is.
 
@@ -270,10 +289,19 @@ def _perform_capture(request_context: Any, capture_from: Any,
         # carry the context's cookies/headers to a `Location` the guard has
         # never seen, and this fetch is engine-directed like any other.
         url = capture_from.url
+        if credential_check is not None and not credential_check(url):
+            return Outcome(action_result=ActionResult(
+                ok=False, error="capture url refused: destination is outside "
+                                "credential origins"), capture_state=False)
         for hop in range(_DEFAULT_MAX_REDIRECTS + 1):
-            response = request_context.fetch(
-                url, method="GET", timeout=12000,
-                fail_on_status_code=False, max_redirects=0)
+            fetch_kwargs: dict[str, Any] = {
+                "method": "GET", "timeout": 12000,
+                "fail_on_status_code": False, "max_redirects": 0}
+            if ignore_https_errors is not None:
+                fetch_kwargs["ignore_https_errors"] = ignore_https_errors
+            response = request_context.fetch(url, **fetch_kwargs)
+            if fetched is not None:
+                fetched.append(response)
             location = response.headers.get("location")
             if (response.status not in _REDIRECT_STATUSES or not location
                     or hop == _DEFAULT_MAX_REDIRECTS):
@@ -285,7 +313,26 @@ def _perform_capture(request_context: Any, capture_from: Any,
                     ok=False, error="capture redirect refused: %s"
                                     % hop_decision.reason),
                     capture_state=False)
-        body = decode_body(response.body(), dict(response.headers))
+            if credential_check is not None and not credential_check(url):
+                return Outcome(action_result=ActionResult(
+                    ok=False, error="capture redirect refused: destination is "
+                                    "outside credential origins"),
+                    capture_state=False)
+        capture_headers = dict(response.headers or {})
+        if is_streaming_body(capture_headers):
+            return Outcome(action_result=ActionResult(
+                ok=False, error="capture refused: streaming response would "
+                                "never finish"), capture_state=False)
+        capture_length = _content_length(capture_headers)
+        if (capture_length is not None
+                and capture_length > _MAX_BUFFERED_BODY_BYTES):
+            return Outcome(action_result=ActionResult(
+                ok=False, error=("capture refused: response declares %d "
+                                 "bytes, over the %d byte cap"
+                                 % (capture_length,
+                                    _MAX_BUFFERED_BODY_BYTES))),
+                capture_state=False)
+        body = decode_body(response.body(), capture_headers)
     except Exception as exc:
         return Outcome(action_result=ActionResult(
             ok=False, error=("capture fetch failed: %s"
@@ -679,7 +726,8 @@ def _script_load(session: BrowserSession, directive: Directive) -> Outcome:
                 script.onload = () => finish(true);
                 script.onerror = () => finish(false, 'script request failed');
                 document.head.appendChild(script);
-                setTimeout(() => finish(false, 'script request timed out'), timeoutMs);
+                const arm = window.__sksNativeSetTimeout || window.setTimeout;
+                arm(() => finish(false, 'script request timed out'), timeoutMs);
             });
             return outcome;
         }""",
@@ -869,6 +917,26 @@ def _fill_submit(session: BrowserSession, directive: Directive,
                 error=f"form proof refused: method override failed: {exc}"[:300]),
                 capture_state=True)
 
+    try:
+        return _fill_submit_after_method(
+            session, directive, page, form, form_action, override_method,
+            original_form_method)
+    finally:
+        if override_method and original_form_method:
+            # Do not let a proof-stage override bleed into the next directive
+            # when the form handler stayed on the same document (even on an
+            # early refusal or an exception after the mutation).
+            try:
+                form.evaluate("(f, method) => { f.method = method; }",
+                              original_form_method)
+            except Exception:
+                pass
+
+
+def _fill_submit_after_method(session: BrowserSession, directive: Directive,
+                              page: Any, form: Any, form_action: str,
+                              override_method: str,
+                              original_form_method: Optional[str]) -> Outcome:
     submit_method = override_method or str(form.get_attribute("method") or "GET").upper()
     for name, value in (directive.values or {}).items():
         handle = secret_name(value)
@@ -887,6 +955,11 @@ def _fill_submit(session: BrowserSession, directive: Directive,
             # submission; typing nothing is both correct and the point.
             filled[name] = "<preserved>"
             continue
+        if secret_name(value) is not None:
+            # The captured submission body carries the real value; remember
+            # the field name so a short/ubiquitous password is redacted by
+            # name in the browser capture, not left to global scrubbing.
+            register_secret_field(name)
         real = resolve_secret(value)
         if _fill_field(form, name, real):
             # the LOG records the handle, never the substituted value - this
@@ -960,14 +1033,6 @@ def _fill_submit(session: BrowserSession, directive: Directive,
     # and session observers run, without charging every form attempt the
     # network-idle timeout.
     _settle_after_interaction(page, submit_token, extra_ms=400)
-    if override_method and original_form_method:
-        # Do not let a proof-stage override bleed into the next directive when
-        # the form handler stayed on the same document (common in SPAs).
-        try:
-            form.evaluate("(f, method) => { f.method = method; }",
-                          original_form_method)
-        except Exception:
-            pass
     return Outcome(action_result=ActionResult(
         ok=True, detail={"selector": selector, "filled": list(filled),
                          "extra_filled": extra_filled,
@@ -1368,6 +1433,15 @@ def _secret_in_body_refused(session: Any, directive: Directive) -> Optional[str]
     body = directive.body or ""
     if not _has_secret_handle(body):
         return None
+    # A Host/:authority override makes `_credentials_only_for_its_own_host`
+    # mark the request anonymous so the URL's session is not attached; the
+    # body secret must obey the same decision or it resolves to the real
+    # password for whichever virtual host that header names. Only that
+    # override counts: an anonymous login probe (session fixation) carries
+    # the password by design.
+    if _credentials_only_for_its_own_host(
+            directive.model_copy(update={"anonymous": False})).anonymous:
+        return "a secret goes only into a request body to a credential origin"
     method = "POST" if directive.kind == "probe_ws" else (directive.method or "GET").upper()
     if method not in ("GET", "HEAD") and session.credentials_allowed(directive.url):
         return None
@@ -1561,22 +1635,34 @@ def _settle(page: Any, extra_ms: int = 0,
     origin = settle.origin_of(getattr(page, "url", "") or "")
     settle.note_navigation(origin)
     mode = settle.mode_for(origin)
-    shape = settle.shape_of(page) if mode in ("fast", "calibrate") else None
 
     if mode == "fast":
-        if (settle.is_new_shape(origin, shape)
-                and settle.calibration_is_due(origin)):
-            # A new section/template on a proven origin gets one full
-            # calibration: the measured 650 ms full wait is paid once per
-            # shape instead of on every 25th page of a same-shape crawl, and
-            # a duty limit keeps a site with a new template on every page
-            # from paying it on every page.
-            mode = "calibrate"
-        else:
-            if settle.fast_settle(page) is not None:
-                return
+        if settle.fast_settle(page) is None:
             _slow_settle(page, extra_ms, wait_network_idle)
             return
+        # Shape is read AFTER the settle: a route that renders its template
+        # after networkidle/fast settle shows its shell before, and recording
+        # that stale shell would hide every later template behind it.
+        shape = settle.shape_of(page)
+        if (settle.is_new_shape(origin, shape)
+                and settle.calibration_is_due(origin)):
+            calibration_started = time.monotonic()
+            try:
+                fast_fp = settle.fingerprint(page)
+                _slow_settle(page, extra_ms, wait_network_idle)
+                slow_fp = settle.fingerprint(page)
+                final_shape = settle.shape_of(page) or shape
+                if fast_fp is None or slow_fp is None:
+                    settle.record(origin, False)
+                else:
+                    agreed = fast_fp == slow_fp
+                    settle.record(origin, agreed)
+                    if agreed:
+                        settle.note_shape(origin, final_shape)
+            finally:
+                settle.note_calibration(origin, calibration_started,
+                                        time.monotonic() - calibration_started)
+        return
 
     if mode == "calibrate":
         # Settle BOTH ways and compare what a check would actually have
@@ -1594,13 +1680,14 @@ def _settle(page: Any, extra_ms: int = 0,
             fast_fp = settle.fingerprint(page)
             _slow_settle(page, extra_ms, wait_network_idle)
             slow_fp = settle.fingerprint(page)
+            final_shape = settle.shape_of(page)
             if fast_fp is None or slow_fp is None:
                 settle.record(origin, False)
             else:
                 agreed = fast_fp == slow_fp
                 settle.record(origin, agreed)
                 if agreed:
-                    settle.note_shape(origin, shape)
+                    settle.note_shape(origin, final_shape)
         finally:
             settle.note_calibration(origin, calibration_started,
                                     time.monotonic() - calibration_started)
@@ -1635,6 +1722,51 @@ def _set_cookie_values(pairs: Any) -> list[str]:
         if str(name).lower() == "set-cookie":
             out.append(redact_text(str(value), 400))
     return out
+
+
+def _response_header_pairs(response: Any) -> list[Any]:
+    """Raw response header pairs when the transport exposes them.
+
+    Playwright's `APIResponse.headers_array` is a property/list of
+    `{"name", "value"}` dicts; fall back to the header mapping for fakes and
+    older shapes.
+    """
+    try:
+        pairs = response.headers_array
+        if callable(pairs):
+            pairs = pairs()
+        if pairs:
+            return list(pairs)
+    except Exception:
+        pass
+    try:
+        return list((response.headers or {}).items())
+    except Exception:
+        return []
+
+
+def _api_ignore_https_errors(session: Any) -> bool:
+    """Whether the probe transport should skip TLS verification.
+
+    BrowserSession exposes `api_ignore_https_errors` (supplying `--ca-cert`
+    turns verification on even though Chromium still ignores it); hand-built
+    test doubles only carry `ignore_https_errors`.
+    """
+    value = getattr(session, "api_ignore_https_errors", None)
+    if isinstance(value, bool):
+        return value
+    return bool(getattr(session, "ignore_https_errors", True))
+
+
+def _ssl_verification_context(session: Any) -> Optional[ssl.SSLContext]:
+    """TLS context for raw-socket transports: verify (+ feed --ca-cert) or not."""
+    if _api_ignore_https_errors(session):
+        return ssl._create_unverified_context()
+    context = ssl.create_default_context()
+    ca = getattr(session, "ca_cert_path", None)
+    if ca:
+        context.load_verify_locations(cafile=ca)
+    return context
 
 
 def _probe_raw_query(session: BrowserSession, directive: Directive,
@@ -1688,12 +1820,12 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
     wait = pacing.claim(_host_of(directive.url), directive.url)
     if wait:
         time.sleep(wait)
+    started = time.monotonic()
     connection = None
     try:
         target_port = parsed.port or (443 if parsed.scheme == "https" else 80)
         if parsed.scheme == "https":
-            context = (ssl._create_unverified_context()
-                       if session.ignore_https_errors else ssl.create_default_context())
+            context = _ssl_verification_context(session)
             connection = http.client.HTTPSConnection(
                 parsed.hostname, target_port, timeout=12000 / 1000,
                 context=context)
@@ -1742,13 +1874,18 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
         # `len(raw)` alone would under-report a genuinely larger body.
         content_length = response_headers.get("content-length") or \
             response_headers.get("Content-Length")
+        elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+        pause = _rate_limit_pause(_host_of(directive.url), response.status,
+                                  response_headers, url=directive.url)
+        if pause > 0:
+            time.sleep(pause)
         probe = ProbeResponse(
             url=directive.url, status=response.status, ok=True,
             headers=response_headers, set_cookie=set_cookie, body_sample=body,
             body_length=(int(content_length)
                         if content_length and str(content_length).isdigit()
                         else len(raw)),
-            elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+            elapsed_ms=elapsed_ms,
             redirect_location=response_headers.get("location"),
             raw_request=_raw_request(
                 directive, {"method": method, "headers": safe_headers,
@@ -1761,10 +1898,12 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
                                                "transport": "raw-query"}),
             probe=probe, capture_state=False)
     except Exception as exc:
+        elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+        _pause_after_no_answer(directive.url or "")
         probe = ProbeResponse(
             url=directive.url, ok=False,
             error=f"{type(exc).__name__}: {exc}"[:300],
-            elapsed_ms=round((time.monotonic() - started) * 1000, 3))
+            elapsed_ms=elapsed_ms)
         return Outcome(action_result=ActionResult(
             ok=True, detail={"probe": "raw-query-failed"}),
                        probe=probe, capture_state=False)
@@ -2004,10 +2143,21 @@ def _pause_after_no_answer(url: str) -> None:
 def _probe_http(session: BrowserSession, directive: Directive,
                 capture: CaptureRules, guard: ScopeGuard,
                 retried: bool = False) -> Outcome:
+    fetched: list = []
+    try:
+        return _probe_http_hops(session, directive, capture, guard, retried, fetched)
+    finally:
+        dispose_responses(fetched)
+
+
+def _probe_http_hops(session: BrowserSession, directive: Directive,
+                     capture: CaptureRules, guard: ScopeGuard,
+                     retried: bool, fetched: list) -> Outcome:
     if directive.raw_query:
         return _probe_raw_query(session, directive, capture)
     if directive.browser_context:
         return _probe_page_context(session, directive, capture)
+    elapsed_s = 0.0
     started = time.monotonic()
     kwargs: dict[str, Any] = {
         "method": (directive.method or "GET").upper(),
@@ -2022,6 +2172,10 @@ def _probe_http(session: BrowserSession, directive: Directive,
         # an attacker-controlled host with the operator's Authorization header
         # attached, since `execute()` only scope-checks the directive's OWN url.
         "max_redirects": 0,
+        # Per-request verification: `--ca-cert` must make sequential probes
+        # verify just like the batch/raw/ws transports, while Chromium's own
+        # context stays tolerant of a private CA it cannot be taught to trust.
+        "ignore_https_errors": _api_ignore_https_errors(session),
     }
     # `_probe_http` fetches through `context.request`, NOT through the page -
     # Playwright's route guard (which normally injects the operator's headers,
@@ -2069,6 +2223,8 @@ def _probe_http(session: BrowserSession, directive: Directive,
                            capture_state=False)
     follow_cap = (_DEFAULT_MAX_REDIRECTS if directive.max_redirects is None
                  else max(0, int(directive.max_redirects)))
+    captured: Optional[str] = None
+    redirected = False
     try:
         if directive.auth_profile == "secondary":
             request_context = session.secondary_request_context()
@@ -2095,8 +2251,12 @@ def _probe_http(session: BrowserSession, directive: Directive,
         else:
             request_context = session.context.request
         if directive.capture_from is not None:
-            captured = _perform_capture(request_context, directive.capture_from, guard,
-                                        operator_cookies=getattr(session, "preset_cookies", None))
+            captured = _perform_capture(
+                request_context, directive.capture_from, guard,
+                operator_cookies=getattr(session, "preset_cookies", None),
+                credential_check=getattr(session, "credentials_allowed", None),
+                ignore_https_errors=_api_ignore_https_errors(session),
+                fetched=fetched)
             if isinstance(captured, Outcome):
                 return captured
             if kwargs.get("data") is not None:
@@ -2116,9 +2276,14 @@ def _probe_http(session: BrowserSession, directive: Directive,
                 wait = pacing.claim(_host_of(url), url)
                 if wait:
                     time.sleep(wait)
-                tried = time.monotonic()
+                # Start the clock only once the request is actually sent:
+                # pacing waits, capture_from's extra fetch and retry backoff
+                # are OUR time, not the application's response time.
+                started = time.monotonic()
                 try:
                     response = request_context.fetch(url, **kwargs)
+                    fetched.append(response)
+                    elapsed_s += time.monotonic() - started
                     break
                 except Exception as exc:
                     delay = transient.retry_delay(exc, kwargs["method"], attempt)
@@ -2126,9 +2291,6 @@ def _probe_http(session: BrowserSession, directive: Directive,
                         raise
                     log.info("probe %s retried after %s", url[:200], exc)
                     time.sleep(delay)
-                    # The failed attempt and the wait are not the application's
-                    # response time - keep them out of elapsed_ms.
-                    started += time.monotonic() - tried
             if response.status not in _REDIRECT_STATUSES or hop == follow_cap:
                 break
             location = response.headers.get("location")
@@ -2145,7 +2307,8 @@ def _probe_http(session: BrowserSession, directive: Directive,
                 session.record_scope_refusal(next_url, via="probe-redirect")
                 break
             if not session.credentials_allowed(next_url):
-                _strip_credentials(session, kwargs.get("headers") or {})
+                _strip_credentials(session, kwargs.get("headers") or {},
+                                   captured=captured or "")
                 # The headers were never the only place a credential
                 # travels. A login probe carries the operator's password in
                 # its BODY, resolved from a secret handle inside this
@@ -2156,26 +2319,42 @@ def _probe_http(session: BrowserSession, directive: Directive,
                 # receives the real password: exactly the axis
                 # `credential_origins` exists to protect, defeated by the
                 # one redirect that preserves what it is protecting.
-                if _has_secret_handle(directive.body):
+                if (_has_secret_handle(directive.body)
+                        or _has_capture_placeholder(directive.body)):
                     kwargs.pop("data", None)
+            if urlparse(next_url).netloc.lower() != urlparse(url).netloc.lower():
+                hdrs = kwargs.get("headers")
+                if isinstance(hdrs, dict):
+                    for header_name in [n for n in hdrs
+                                        if n.lower() in ("host", ":authority")]:
+                        del hdrs[header_name]
             if response.status == 303 or (response.status in (301, 302)
                                           and kwargs["method"] != "GET"):
                 kwargs["method"] = "GET"
                 kwargs.pop("data", None)
             url = next_url
+            redirected = True
     except Exception as exc:
         probe = ProbeResponse(url=directive.url or "", ok=False,
                               error=f"{type(exc).__name__}: {exc}"[:300],
-                              elapsed_ms=round((time.monotonic() - started) * 1000, 3))
+                              elapsed_ms=round((elapsed_s + time.monotonic()
+                                                - started) * 1000, 3))
         # After `elapsed_ms` is taken, for the same reason the answered path
         # takes its reading before the pause: our own wait is not latency.
         _pause_after_no_answer(directive.url or "")
         return Outcome(action_result=ActionResult(ok=True, detail={"probe": "failed"}),
                        probe=probe, capture_state=False)
 
+    # The mapping for headers; the raw pairs only for the Set-Cookie list
+    # (`dict()` over Playwright's `{"name", "value"}` pairs is not a header map).
     headers = {}
+    set_cookie: list[str] = []
     try:
         headers = redact_headers(dict(response.headers))
+    except Exception:
+        pass
+    try:
+        set_cookie = _set_cookie_values(_response_header_pairs(response))
     except Exception:
         pass
     body = ""
@@ -2214,19 +2393,22 @@ def _probe_http(session: BrowserSession, directive: Directive,
     # Measured BEFORE any backoff sleep: a rate-limit pause is our own wait,
     # not the application's response time.
     # Kept to microsecond precision on purpose - see `ProbeResponse.elapsed_ms`.
-    elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+    elapsed_ms = round(elapsed_s * 1000, 3)
     pause = _rate_limit_pause(_host_of(response.url), response.status, headers,
                               url=response.url)
     if pause > 0:
         time.sleep(pause)
-    if response.status == 429 and not retried:
+    if response.status == 429 and not retried and not redirected:
         # The target refused to process it - send it once more after the
         # pause. Concurrent batches against a target that admits few simultaneous requests
-        # can otherwise see most probes answered 429.
+        # can otherwise see most probes answered 429. Do NOT do this after a
+        # redirect: re-entering with the original directive would replay the
+        # initial method/body (e.g. POST a login form) rather than the final
+        # redirect hop.
         return _probe_http(session, directive, capture, guard, retried=True)
     probe = ProbeResponse(
         url=response.url, status=response.status, ok=True, headers=headers,
-        body_sample=body, body_length=body_length,
+        set_cookie=set_cookie, body_sample=body, body_length=body_length,
         elapsed_ms=elapsed_ms,
         redirect_location=headers.get("location") or headers.get("Location"),
         # `response.url` rather than `directive.url`: the redirect loop above
@@ -2299,7 +2481,10 @@ def _build_probe_spec(session: BrowserSession, directive: Directive
         "method": (directive.method or "GET").upper(),
         "headers": headers,
         "body": body,
-        "body_encoding": directive.body_encoding,
+        # `_directive_body` already decoded base64 into bytes; keeping
+        # `body_encoding="base64"` made the async worker base64-decode the
+        # decoded binary a second time and refuse every binary probe.
+        "body_encoding": None,
         "timeout_ms": directive.timeout_ms or 12000,
         "max_redirects": follow_cap,
         # Names the async hop loop must drop when a redirect leaves
@@ -2331,9 +2516,10 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
         # A batch is where a strangled host shows up first, eight dead
         # probes at a time - so this is the call site that matters most.
         _pause_after_no_answer(raw.get("url") or spec["url"])
+        action_elapsed = int(raw.get("elapsed_ms") or 0)
         return Outcome(
             action_result=ActionResult(ok=True, detail={"probe": "failed"},
-                                       elapsed_ms=raw.get("elapsed_ms") or 0),
+                                       elapsed_ms=action_elapsed),
             probe=probe, capture_state=False)
 
     headers = {}
@@ -2341,6 +2527,8 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
         headers = redact_headers(dict(raw.get("headers") or {}))
     except Exception:
         pass
+    set_cookie = [redact_text(str(value), 400)
+                  for value in (raw.get("set_cookie") or [])]
     body = ""
     body_length = 0
     declared_length = raw.get("declared_length")
@@ -2367,6 +2555,13 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
                 body_length = 0
                 body = redact_text("[body could not be read: %s]"
                                    % type(exc).__name__, limit)
+        elif raw.get("body_error"):
+            # The async worker could not read the body at all (a reset or
+            # truncated chunk after the headers arrived). Leaving it as ""
+            # with ok=True is the same false clean as a decode failure.
+            body_length = 0
+            body = redact_text("[body could not be read: %s]"
+                               % raw["body_error"], limit)
     elapsed_ms = raw.get("elapsed_ms") or 0
     status = raw.get("status")
     url = raw.get("url") or spec["url"]
@@ -2374,10 +2569,13 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
     if pause > 0:
         time.sleep(pause)
     final_kwargs = {"method": raw.get("final_method") or spec["method"],
-                    "headers": spec["headers"], "data": raw.get("final_data")}
+                    "headers": (raw["final_headers"] if "final_headers" in raw
+                                else spec["headers"]),
+                    "data": raw.get("final_data")}
     probe = ProbeResponse(
         url=url, status=status, ok=True, headers=headers,
-        body_sample=body, body_length=body_length, elapsed_ms=elapsed_ms,
+        set_cookie=set_cookie, body_sample=body, body_length=body_length,
+        elapsed_ms=elapsed_ms,
         redirect_location=headers.get("location") or headers.get("Location"),
         # `url` is `raw["url"]`, the hop the batch worker finished on, and
         # `final_kwargs` already carries its final method and body.
@@ -2385,9 +2583,10 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
         raw_response=_raw_response(status, headers, body),
         body_z=compress_body(body),
     )
+    action_elapsed = int(elapsed_ms)
     return Outcome(
         action_result=ActionResult(ok=True, detail={"status": status},
-                                   elapsed_ms=elapsed_ms),
+                                   elapsed_ms=action_elapsed),
         probe=probe, capture_state=False)
 
 
@@ -2484,7 +2683,11 @@ def execute_batch(session: BrowserSession, directives: list[Directive],
         by_directive_id = {r["directive_id"]: r for r in raw_results}
         for spec, position in zip(specs, spec_positions):
             raw = by_directive_id.get(spec["directive_id"])
-            directive = directives[position]
+            # Use the guarded copy here too: the batch spec was built from
+            # it, and a 429 retry through `_probe_http` must not fall back
+            # to the unguarded directive and attach the operator's headers
+            # to a `Host:` naming another virtual host.
+            directive = _credentials_only_for_its_own_host(directives[position])
             if raw is None:
                 outcomes[position] = Outcome(
                     action_result=ActionResult(
@@ -2498,10 +2701,15 @@ def execute_batch(session: BrowserSession, directives: list[Directive],
                 outcomes[position] = _outcome_from_async_result(
                     directive, spec, raw, capture)
                 probe = outcomes[position].probe
-                if probe is not None and probe.status == 429:
+                redirected = (str(raw.get("url") or "") != str(spec.get("url") or "")
+                              or str(raw.get("final_method") or spec["method"])
+                              != str(spec["method"]))
+                if probe is not None and probe.status == 429 and not redirected:
                     # Concurrency is the likeliest reason a batch member is
                     # refused, so the one retry goes out alone - see the
-                    # sequential path.
+                    # sequential path. After a redirect the original
+                    # directive would replay the initial method/body instead
+                    # of the final hop, so leave the 429 as the answer.
                     outcomes[position] = _probe_http(
                         session, directive, capture, guard, retried=True)
 
@@ -2628,7 +2836,7 @@ def _probe_page_context(session: BrowserSession, directive: Directive,
                                limit)
         # Same backoff as the request-context path: a rate limiter does not
         # care which of our two transports asked. Measured before the sleep.
-        page_elapsed_ms = int((time.monotonic() - started) * 1000)
+        page_elapsed_ms = round((time.monotonic() - started) * 1000, 3)
         page_url = str(raw.get("url") or directive.url or "")
         page_pause = _rate_limit_pause(_host_of(page_url), status, headers,
                                        url=page_url)
@@ -2647,11 +2855,13 @@ def _probe_page_context(session: BrowserSession, directive: Directive,
             ok=True, detail={"status": status, "page_context": True}),
             probe=probe, capture_state=False)
     except Exception as exc:
+        elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+        _pause_after_no_answer(directive.url or "")
         return Outcome(
             action_result=ActionResult(ok=True, detail={"probe": "failed"}),
             probe=ProbeResponse(url=directive.url or "", ok=False,
                                 error=f"{type(exc).__name__}: {exc}"[:300],
-                                elapsed_ms=round((time.monotonic() - started) * 1000, 3)),
+                                elapsed_ms=elapsed_ms),
             capture_state=False)
 
 
@@ -2812,12 +3022,18 @@ def _probe_ws(session: BrowserSession, directive: Directive,
     else:
         cookie_header = None
 
-    def elapsed_ms() -> int:
-        return int((time.monotonic() - started) * 1000)
+    def elapsed_ms() -> float:
+        return round((time.monotonic() - started) * 1000, 3)
 
     connect_timeout_s = (directive.timeout_ms or 8000) / 1000.0
     reply_timeout_s = min(connect_timeout_s, 4.0)
-    sslopt = {"cert_reqs": ssl.CERT_NONE} if session.ignore_https_errors else None
+    if _api_ignore_https_errors(session):
+        sslopt: Optional[dict[str, Any]] = {"cert_reqs": ssl.CERT_NONE}
+    else:
+        sslopt = {"cert_reqs": ssl.CERT_REQUIRED}
+        ca = getattr(session, "ca_cert_path", None)
+        if ca:
+            sslopt["ca_certs"] = ca
     raw_request = _ws_raw_request(url, headers, origin, directive.body)
     wait = pacing.claim(_host_of(url), url)
     if wait:
@@ -2840,19 +3056,27 @@ def _probe_ws(session: BrowserSession, directive: Directive,
         # informative result (a hostile Origin refused, an anonymous
         # connection refused), not a transport failure. Mirrors `_probe_http`
         # treating any completed exchange, error status included, as `ok`.
+        elapsed = elapsed_ms()
+        exc_headers = redact_headers(dict(getattr(exc, "resp_headers", None) or {}))
+        pause = _rate_limit_pause(_host_of(url), exc.status_code, exc_headers,
+                                  url=url)
+        if pause > 0:
+            time.sleep(pause)
         probe = ProbeResponse(
             url=url, status=exc.status_code, ok=True,
-            headers=redact_headers(dict(getattr(exc, "resp_headers", None) or {})),
+            headers=exc_headers,
             raw_request=raw_request,
             raw_response="HTTP %s (handshake refused)" % exc.status_code,
-            elapsed_ms=elapsed_ms())
+            elapsed_ms=elapsed)
         return Outcome(action_result=ActionResult(
             ok=True, detail={"probe": "handshake-refused"}),
             probe=probe, capture_state=False)
     except Exception as exc:
+        elapsed = elapsed_ms()
+        _pause_after_no_answer(url)
         probe = ProbeResponse(url=url, ok=False,
                               error=f"{type(exc).__name__}: {exc}"[:300],
-                              raw_request=raw_request, elapsed_ms=elapsed_ms())
+                              raw_request=raw_request, elapsed_ms=elapsed)
         return Outcome(action_result=ActionResult(ok=True, detail={"probe": "failed"}),
                        probe=probe, capture_state=False)
 
@@ -2906,6 +3130,13 @@ def _probe_ws(session: BrowserSession, directive: Directive,
     # consumer distinguish a genuine accept from an accept-then-reject without a
     # second field in every `_probe_ws` result.
     status = 1006 if rejected_after_accept else 101
+    elapsed = elapsed_ms()
+    if rejected_after_accept:
+        _pause_after_no_answer(url)
+    else:
+        pause = _rate_limit_pause(_host_of(url), status, {}, url=url)
+        if pause > 0:
+            time.sleep(pause)
     probe = ProbeResponse(
         url=url, status=status, ok=True, body_sample=body, body_length=len(reply),
         raw_request=raw_request,
@@ -2914,7 +3145,7 @@ def _probe_ws(session: BrowserSession, directive: Directive,
             rejected_after_accept else
             "HTTP/1.1 101 Switching Protocols\r\n\r\n(closed with no reply)",
             limit + 200),
-        elapsed_ms=elapsed_ms())
+        elapsed_ms=elapsed)
     return Outcome(action_result=ActionResult(ok=True, detail={"status": status}),
                    probe=probe, capture_state=False)
 
@@ -3089,7 +3320,8 @@ def probe_from_network(directive: Directive, events: list[Any],
     # `response_headers` is a collapsed dict, so this carries every
     # `Set-Cookie` the browser capture saw (`agent/browser.py`).
     res_set_cookie = list(getattr(event, "set_cookie", None) or [])
-    body = str(getattr(event, "request_body_sample", None) or "")
+    body = redact_secret_fields(str(
+        getattr(event, "request_body_sample", None) or ""))
     response_body = str(getattr(event, "response_body_sample", None) or "")
     status = getattr(event, "status", None)
     failure = getattr(event, "failure", None)

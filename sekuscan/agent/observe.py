@@ -94,8 +94,19 @@ COLLECT_JS = r"""
       let part = node.tagName.toLowerCase();
       const parent = node.parentElement;
       if (!parent) { parts.unshift(part); break; }
-      const sibs = Array.from(parent.children).filter(c => c.tagName === node.tagName);
-      if (sibs.length > 1) part += ":nth-of-type(" + (sibs.indexOf(node) + 1) + ")";
+      // Walk the live HTMLCollection once instead of `Array.from(...).filter(...)`
+      // per ancestor: on a 150-row page this function was ~88% of observation
+      // cost because every action paid two sibling-array allocations per level.
+      let sameTag = 0;
+      let position = 0;
+      const tag = node.tagName;
+      for (const child of parent.children) {
+        if (child.tagName === tag) {
+          sameTag += 1;
+          if (child === node) position = sameTag;
+        }
+      }
+      if (sameTag > 1) part += ":nth-of-type(" + position + ")";
       parts.unshift(part);
       if (parent.id && /^[A-Za-z][\w-]*$/.test(parent.id)) {
         parts.unshift("#" + parent.id);
@@ -382,6 +393,13 @@ COLLECT_JS = r"""
       if (window.getComputedStyle(el).cursor !== "pointer") return false;
       const text = (el.innerText || "").trim();
       if (!text || text.length > 120) return false;
+      // `cursor: pointer` is inherited and links carry it from the UA
+      // stylesheet, so every text-bearing child of an <a>/<button> would
+      // otherwise become a second synthetic control for the same click (24%
+      // of undeclared controls in an older corpus). Real listeners on the
+      // child were already kept by the `wired(el)` branch above.
+      const parent = el.parentElement;
+      if (parent && parent.closest && parent.closest("a[href], button")) return false;
       return !el.querySelector(DECLARED);
     } catch (e) { return false; }
   };
@@ -409,20 +427,46 @@ COLLECT_JS = r"""
   // per ancestor level.
   const controlishNodes = all.filter(controlish);
 
+  // Precompute visibility/rank once and index each visible controlish node by
+  // its ancestors. The old per-input `controlishNodes.filter(node.contains)`
+  // was O(loose_inputs × controlish_nodes × 6 ancestors), each iteration
+  // calling getComputedStyle again inside isHidden, which a large form-builder
+  // page could turn into tens of millions of DOM operations inside one
+  // synchronous evaluate. Building the ancestor index is O(controls × depth).
+  const controlInfo = new Map();
+  const controlsByAncestor = new Map();
+  for (const c of controlishNodes) {
+    const visible = !isHidden(c);
+    const isAnchor = c.tagName === "A" && c.getAttribute("href");
+    const rank = (visible && !isAnchor) ? controlRank(c) : 0;
+    controlInfo.set(c, {visible: visible, anchor: isAnchor, rank: rank});
+    if (!visible || isAnchor) continue;
+    for (let node = c; node; node = node.parentElement) {
+      const bucket = controlsByAncestor.get(node);
+      if (bucket) bucket.push(c);
+      else controlsByAncestor.set(node, [c]);
+    }
+  }
+
   const nearestControl = (el) => {
     // the control a human would press to act on this field: the closest
     // ancestor's first controlish descendant, walking up a bounded distance
     let node = el.parentElement;
     let fallback = null;
     for (let up = 0; node && up < 6; up++, node = node.parentElement) {
-      const candidates = controlishNodes
-        .filter(c => c !== el && node.contains(c) && !isHidden(c) &&
-                    !(c.tagName === "A" && c.getAttribute("href")));
+      const bucket = controlsByAncestor.get(node);
+      if (!bucket) continue;
+      const candidates = bucket.filter(c => c !== el);
       if (!candidates.length) continue;
-      const preferred = candidates.filter(c => controlRank(c) >= 2);
-      if (preferred.length) {
-        preferred.sort((a, b) => controlRank(b) - controlRank(a));
-        return {container: node, control: preferred[0]};
+      let preferred = null;
+      for (const c of candidates) {
+        if ((controlInfo.get(c) || {rank: 0}).rank >= 2) {
+          preferred = c;
+          break;
+        }
+      }
+      if (preferred) {
+        return {container: node, control: preferred};
       }
       if (!fallback) fallback = {container: node, control: candidates[0]};
       // A field-local help/toggle control is not a useful group boundary. Keep
@@ -469,12 +513,13 @@ COLLECT_JS = r"""
   }
 
   const actionNodes = [];
+  const actionRefs = [];
   const actionSeen = new Set();
   for (const el of queryAll(DECLARED)) {
     if (limits.max_actions != null && actionNodes.length >= limits.max_actions) break;
     const ref = cssPath(el);
     if (!ref || actionSeen.has(ref)) continue;
-    actionSeen.add(ref); actionNodes.push(el);
+    actionSeen.add(ref); actionNodes.push(el); actionRefs.push(ref);
   }
   // then the undeclared ones, which is where many applications keep their
   // navigation: a `<div>` with a listener and no attribute to find it by.
@@ -486,9 +531,9 @@ COLLECT_JS = r"""
     if (declared(el)) continue;
     const ref = cssPath(el);
     if (!ref || actionSeen.has(ref)) continue;
-    actionSeen.add(ref); actionNodes.push(el);
+    actionSeen.add(ref); actionNodes.push(el); actionRefs.push(ref);
   }
-  const actions = actionNodes.map(el => {
+  const actions = actionNodes.map((el, actionIndex) => {
     const tag = el.tagName.toLowerCase();
     let kind = "button";
     if (!declared(el)) kind = "control";
@@ -496,7 +541,7 @@ COLLECT_JS = r"""
     else if (tag === "input") kind = String(el.type || "").toLowerCase() === "submit" ? "submit" : "input";
     else if (tag === "button") kind = String(el.type || "").toLowerCase() === "submit" ? "submit" : "button";
     return {
-      ref: cssPath(el),
+      ref: actionRefs[actionIndex],
       kind: kind,
       text: ((el.innerText || el.value || el.getAttribute("aria-label") || "") + "")
         .trim().slice(0, 120),
@@ -506,9 +551,19 @@ COLLECT_JS = r"""
     };
   });
 
-  const inlineScript = queryAll("script:not([src])")
-    .map(s => s.textContent || "").join("\n/*--*/\n")
-    .slice(0, limits.text_sample_bytes);
+  let inlineScript = "";
+  let n = 0;
+  const inlineLimit = limits.text_sample_bytes;
+  for (const s of queryAll("script:not([src])")) {
+    // Separator by count, not by content: an empty first script still
+    // yields the separator the old join produced.
+    const piece = (n++ ? "\n/*--*/\n" : "") + (s.textContent || "");
+    if (inlineScript.length + piece.length >= inlineLimit) {
+      inlineScript = (inlineScript + piece).slice(0, inlineLimit);
+      break;
+    }
+    inlineScript += piece;
+  }
 
   // Through `attrValue()`, not
   // `getAttribute()`, like every
@@ -537,7 +592,8 @@ COLLECT_JS = r"""
       tag: el.tagName.toLowerCase(),
       url: attrValue(el, "src") || attrValue(el, "href") || "",
       integrity: el.getAttribute("integrity") || null,
-      crossorigin: el.getAttribute("crossorigin") || null
+      crossorigin: el.hasAttribute("crossorigin")
+        ? (el.getAttribute("crossorigin") || "anonymous") : null
     }));
 
   const anchorNodes = queryAll("a[href][target]");
@@ -570,6 +626,26 @@ COLLECT_JS = r"""
 
   const text = (document.body ? (document.body.innerText || "") : "");
   const html = document.documentElement ? document.documentElement.outerHTML : "";
+  // On modern apps the <head> alone can exceed html_sample_bytes (Angular
+  // component CSS, WordPress block/global styles, CSS-in-JS), so the old
+  // plain prefix contained no <body> at all on long modern pages.
+  // Serialise the head with each <style>'s
+  // text replaced by a length stub, followed by the body, and slice that
+  // instead. The true full length still travels as html_length; the tiny
+  // inline script sample and DOM fields already carry their own facts.
+  let htmlSample = html.slice(0, limits.html_sample_bytes);
+  if (html.length > limits.html_sample_bytes && document.body && document.head) {
+    try {
+      const headClone = document.head.cloneNode(true);
+      for (const style of headClone.querySelectorAll("style")) {
+        style.textContent = "/* " + (style.textContent || "").length + " CSS chars */";
+      }
+      const openMatch = html.match(/^<html[^>]*>/i);
+      const openTag = openMatch ? openMatch[0] : "";
+      htmlSample = (openTag + headClone.outerHTML + (document.body.outerHTML || "")
+                    + "</html>").slice(0, limits.html_sample_bytes);
+    } catch (e) { /* keep the plain prefix fallback */ }
+  }
 
   return {
     url: location.href,
@@ -578,7 +654,7 @@ COLLECT_JS = r"""
     text_sample: text.slice(0, limits.text_sample_bytes),
     text_length: text.length,
     visible_text_length: text.trim().length,
-    html_sample: html.slice(0, limits.html_sample_bytes),
+    html_sample: htmlSample,
     html_length: html.length,
     links: links,
     anchors: anchors,
@@ -607,10 +683,57 @@ COLLECT_JS = r"""
 # contain one.
 COOKIE_MARKER_RE = re.compile(r"(?i)\bsks[a-z0-9]{4,}")
 
+def _as_text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _as_dicts(value: Any) -> list[dict[str, Any]]:
+    return [item for item in _as_list(value) if isinstance(item, dict)]
+
+
+def _blank_state(session: "BrowserSession", http_status: Optional[int],
+                 requested_url: Optional[str], load_error: Optional[str]
+                 ) -> StateSnapshot:
+    return StateSnapshot(
+        requested_url=requested_url,
+        url=_safe_url(session, requested_url), http_status=http_status,
+        load_error=load_error or "dom-collect-failed: TypeError",
+        blank=True)
+
+
 def observe_state(session: BrowserSession, capture: CaptureRules,
                   http_status: Optional[int] = None,
                   requested_url: Optional[str] = None,
                   load_error: Optional[str] = None) -> StateSnapshot:
+    """Collect and package the current page, never letting a hostile DOM
+    shape abort the scan step."""
+    try:
+        return _observe_state_inner(session, capture, http_status,
+                                    requested_url, load_error)
+    except Exception as exc:
+        log.debug("dom collection failed", exc_info=True)
+        return _blank_state(session, http_status, requested_url,
+                            load_error or
+                            f"dom-collect-failed: {type(exc).__name__}")
+
+
+def _observe_state_inner(session: BrowserSession, capture: CaptureRules,
+                         http_status: Optional[int] = None,
+                         requested_url: Optional[str] = None,
+                         load_error: Optional[str] = None) -> StateSnapshot:
     limits = {
         "max_links": capture.max_links,
         "max_forms": capture.max_forms,
@@ -620,53 +743,67 @@ def observe_state(session: BrowserSession, capture: CaptureRules,
         "registry_key": REGISTRY,
     }
     try:
-        raw: dict[str, Any] = session.page.evaluate(COLLECT_JS, limits)
+        raw: Any = session.page.evaluate(COLLECT_JS, limits)
     except Exception as exc:
         log.debug("dom collection failed", exc_info=True)
-        return StateSnapshot(
-            requested_url=requested_url,
-            url=_safe_url(session, requested_url), http_status=http_status,
-            load_error=load_error or f"dom-collect-failed: {type(exc).__name__}",
-            blank=True)
+        return _blank_state(session, http_status, requested_url,
+                            load_error or
+                            f"dom-collect-failed: {type(exc).__name__}")
+    if not isinstance(raw, dict):
+        return _blank_state(session, http_status, requested_url,
+                            load_error or "dom-collect-failed: TypeError")
 
-    text_sample = redact_text(raw.get("text_sample", ""), capture.text_sample_bytes)
-    html_sample = redact_text(raw.get("html_sample", ""), capture.html_sample_bytes)
-    inline = redact_text(raw.get("inline_script_sample", ""), capture.text_sample_bytes)
+    text_sample = redact_text(_as_text(raw.get("text_sample")),
+                              capture.text_sample_bytes)
+    html_sample = redact_text(_as_text(raw.get("html_sample")),
+                              capture.html_sample_bytes)
+    inline = redact_text(_as_text(raw.get("inline_script_sample")),
+                         capture.text_sample_bytes)
 
     forms = []
-    for f in raw.get("forms", []):
+    for f in _as_dicts(raw.get("forms")):
         inputs = [
             InputSpec(
-                name=i.get("name"), dom_id=i.get("dom_id"),
-                type=i.get("type") or "text",
+                name=_as_text(i.get("name")) or None,
+                dom_id=_as_text(i.get("dom_id")) or None,
+                type=_as_text(i.get("type")) or "text",
                 # form values (including anti-CSRF tokens) are redacted by
                 # `redact_value_sample`, which substitutes a handle for them
                 value_sample=redact_value_sample(
-                    i.get("value_sample"), keep=240,
-                    name=i.get("name"), hidden=bool(i.get("hidden")),
-                    input_type=str(i.get("type") or "").lower()),
-                placeholder=(i.get("placeholder") or None),
-                required=bool(i.get("required")), accept=i.get("accept"),
+                    _as_text(i.get("value_sample")), keep=240,
+                    name=_as_text(i.get("name")),
+                    hidden=bool(i.get("hidden")),
+                    input_type=(_as_text(i.get("type")) or "").lower()),
+                placeholder=(_as_text(i.get("placeholder")) or None),
+                required=bool(i.get("required")), accept=_as_text(i.get("accept")) or None,
+                checked=(bool(i["checked"])
+                         if (i.get("type") in ("checkbox", "radio")
+                             and i.get("checked") is not None) else None),
                 hidden=bool(i.get("hidden")), readonly=bool(i.get("readonly")),
-                maxlength=i.get("maxlength"),
-                options=[str(o)[:40] for o in (i.get("options") or [])],
-            ) for i in f.get("inputs", [])
+                maxlength=(i.get("maxlength")
+                           if isinstance(i.get("maxlength"), int) else None),
+                options=[str(o)[:40] for o in _as_list(i.get("options"))],
+            ) for i in _as_dicts(f.get("inputs"))
         ]
         forms.append(FormSpec(
-            ref=f.get("ref") or "form", action=f.get("action"),
-            method=(f.get("method") or "get"), enctype=f.get("enctype"),
+            ref=_as_text(f.get("ref")) or "form",
+            action=_as_text(f.get("action")) or None,
+            method=(_as_text(f.get("method")) or "get"),
+            enctype=_as_text(f.get("enctype")) or None,
             # a synthetic group has no <form>, so nothing was declared
             method_declared=bool(f.get("method_declared", not f.get("synthetic"))),
-            name=f.get("name"), dom_id=f.get("dom_id"), inputs=inputs,
-            submit_selector=f.get("submit_selector"),
+            name=_as_text(f.get("name")) or None,
+            dom_id=_as_text(f.get("dom_id")) or None, inputs=inputs,
+            submit_selector=_as_text(f.get("submit_selector")) or None,
             synthetic=bool(f.get("synthetic"))))
 
     actions = [
-        ActionSpec(ref=a.get("ref") or "", kind=a.get("kind") or "link",
-                   text=redact_text(a.get("text") or "", 120),
-                   href=a.get("href"), disabled=bool(a.get("disabled")),
+        ActionSpec(ref=_as_text(a.get("ref")), kind=_as_text(a.get("kind")) or "link",
+                   text=redact_text(_as_text(a.get("text")), 120),
+                   href=_as_text(a.get("href")) or None,
+                   disabled=bool(a.get("disabled")),
                    hidden=bool(a.get("hidden")))
-        for a in raw.get("actions", []) if a.get("ref")
+        for a in _as_dicts(raw.get("actions")) if _as_text(a.get("ref"))
     ]
 
     cookies = []
@@ -684,50 +821,54 @@ def observe_state(session: BrowserSession, capture: CaptureRules,
             carries_markers=sorted(set(
                 m.lower() for m in COOKIE_MARKER_RE.findall(raw_value)))))
 
-    visible = int(raw.get("visible_text_length") or 0)
+    visible = _as_int(raw.get("visible_text_length"))
+    html_length = _as_int(raw.get("html_length"))
     return StateSnapshot(
         requested_url=requested_url,
-        url=raw.get("url") or _safe_url(session, requested_url),
+        url=_as_text(raw.get("url")) or _safe_url(session, requested_url),
         http_status=http_status,
-        title=(raw.get("title") or "")[:300],
-        dom_signature=str(raw.get("dom_signature") or "")[:32],
+        title=_as_text(raw.get("title"))[:300],
+        dom_signature=_as_text(raw.get("dom_signature"))[:32],
         # A stable digest, not `hash()`: Python randomises string hashing per
         # process, so `hash()` would differ between runs and break any
         # comparison that spans processes.
         text_hash=hashlib.sha1(
             text_sample.encode("utf-8", "replace")).hexdigest()[:16],
-        text_sample=text_sample, text_length=int(raw.get("text_length") or 0),
-        html_sample=html_sample, html_length=int(raw.get("html_length") or 0),
+        text_sample=text_sample, text_length=_as_int(raw.get("text_length")),
+        html_sample=html_sample, html_length=html_length,
         visible_text_length=visible,
-        links=[str(h)[:600] for h in raw.get("links", [])],
+        links=[str(h)[:600] for h in _as_list(raw.get("links")) if h],
         anchors=[
             AnchorSpec(
                 href=str(a.get("href") or "")[:600],
                 target=(str(a.get("target") or "")[:40] or None),
                 rel=(str(a.get("rel") or "")[:200] or None),
                 text=(str(a.get("text") or "")[:120] or None))
-            for a in (raw.get("anchors") or []) if a.get("href")],
+            for a in _as_dicts(raw.get("anchors")) if a.get("href")],
         forms=forms, actions=actions, cookies=cookies,
-        script_srcs=[str(s)[:400] for s in raw.get("script_srcs", []) if s],
+        script_srcs=[str(s)[:400] for s in _as_list(raw.get("script_srcs")) if s],
         subresources=[
             SubresourceSpec(
                 tag=str(s.get("tag") or "script")[:16],
                 url=str(s.get("url") or "")[:400],
                 integrity=(str(s["integrity"])[:200] if s.get("integrity") else None),
-                crossorigin=(str(s["crossorigin"])[:32] if s.get("crossorigin") else None))
-            for s in (raw.get("subresources") or []) if s.get("url")],
+                crossorigin=(str(s["crossorigin"])[:32]
+                             if s.get("crossorigin") is not None else None))
+            for s in _as_dicts(raw.get("subresources")) if s.get("url")],
         dom_nodes_total=int(raw.get("dom_nodes_total") or 0),
         anchors_total=int(raw.get("anchors_total") or 0),
         script_srcs_total=int(raw.get("script_srcs_total") or 0),
         subresources_total=int(raw.get("subresources_total") or 0),
         inline_script_sample=inline,
         meta={
-            **{str(k): str(v) for k, v in (raw.get("meta") or {}).items()},
-            "css_style_fingerprint": str(raw.get("css_style_fingerprint") or ""),
-            "css_body_style": str(raw.get("css_body_style") or ""),
+            **{str(k): str(v) for k, v in
+               (raw.get("meta") if isinstance(raw.get("meta"), dict)
+                else {}).items()},
+            "css_style_fingerprint": _as_text(raw.get("css_style_fingerprint")),
+            "css_body_style": _as_text(raw.get("css_body_style")),
         },
         load_error=load_error,
-        blank=(visible < 10 and not forms and int(raw.get("html_length") or 0) < 2000),
+        blank=(visible < 10 and not forms and html_length < 2000),
     )
 
 

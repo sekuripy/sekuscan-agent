@@ -148,20 +148,73 @@ class _Completed:
 def _run_bounded(argv: "list[str] | str", timeout_s: float) -> "_Completed":
     """`subprocess.run(capture_output=True)` with a ceiling on the OUTPUT.
 
-    The stock call bounds only TIME. This bounds bytes as well, and kills the
-    child when it exceeds them rather than reading on to the timeout.
+    The stock call bounds only TIME. This bounds bytes as well: stdout and
+    stderr are read incrementally by two daemon threads and the child is
+    killed as soon as either stream exceeds `SECRET_MAX_BYTES`, instead of
+    `communicate()` buffering unlimited output in memory before slicing.
     """
+    import threading
+
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
+
+    def _reader(stream: Any, chunks: list[str]) -> None:
+        kept = 0
+        try:
+            while True:
+                piece = stream.read(4096)
+                if not piece:
+                    break
+                room = SECRET_MAX_BYTES - kept
+                if room > 0:
+                    chunk = piece[:room]
+                    chunks.append(chunk)
+                    kept += len(chunk)
+                if len(piece) > room:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    stdout = proc.stdout
+    stderr = proc.stderr
+    readers = [
+        threading.Thread(target=_reader, args=(stdout, out_chunks), daemon=True)
+        if stdout is not None else None,
+        threading.Thread(target=_reader, args=(stderr, err_chunks), daemon=True)
+        if stderr is not None else None,
+    ]
+    for thread in readers:
+        if thread is not None:
+            thread.start()
+    timed_out = False
     try:
-        out, err = proc.communicate(timeout=timeout_s)
+        proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        raise
+        timed_out = True
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        proc.wait()
+    for thread in readers:
+        if thread is not None:
+            thread.join(timeout=2.0)
+    if timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout_s)
     return _Completed(proc.returncode,
-                      (out or "")[:SECRET_MAX_BYTES],
-                      (err or "")[:SECRET_MAX_BYTES])
+                      "".join(out_chunks)[:SECRET_MAX_BYTES],
+                      "".join(err_chunks)[:SECRET_MAX_BYTES])
 
 
 def resolve_secret(value: Optional[str]) -> Optional[str]:

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.25
+
+- The agent's memory no longer grows with every request it sends. Each
+  response was kept in memory until the scan ended, and in a long scan the
+  browser's driver alone reached about 1 GB. It now stays near 200 MB.
+- `agent-trace.json` is written to disk while the scan runs instead of
+  being held in memory until the end. In a long scan that saves over 1 GB.
+- The agent tells the engine how many CPUs and how much memory its machine
+  has, and the report records it. A slow scan is most often a host that is
+  too small, and this shows it at once.
+- An `http://` engine address now goes through `HTTP_PROXY` when one is set.
+- A short or common password, such as `admin`, typed into a login form no
+  longer reaches the engine in captured request bodies.
+- A retried request still sends your headers only to the target's own hosts.
+- A page that replaces `setTimeout` no longer hangs the browser until the
+  watchdog stops it, and a browser that stalls now leaves `agent-trace.json`
+  and a stop reason behind.
+
 ## 0.2.24
 
 - Faster scans. Pages that look like ones already seen skip the long wait

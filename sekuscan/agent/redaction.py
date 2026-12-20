@@ -164,6 +164,12 @@ _OPERATOR_HEADERS: set[str] = set()
 #: cookie and header values). `scrub_secrets` removes them from everything
 #: sent to the engine, whatever path carried them there.
 _SECRET_VALUES: set[str] = set()
+#: Field names the agent filled with a secret handle (`Directive.values` in a
+#: `fill_submit`). A short or ubiquitous password is deliberately left out of
+#: `_SECRET_VALUES` (substring-scrubbing "admin" everywhere would erase the
+#: login page), so the browser-capture path redacts the VALUE of exactly
+#: these fields in a posted body instead.
+_SECRET_FIELD_NAMES: set[str] = set()
 #: Shorter values are not scrubbed: they would match unrelated text.
 MIN_SECRET_LENGTH = 4
 #: Values that appear on every login page; scrubbing them would erase the
@@ -184,6 +190,7 @@ def register_secret_values(values) -> None:
     """The operator-supplied values `scrub_secrets` removes (replaces any
     earlier set, so one run's secrets never outlive it in a process)."""
     _SECRET_VALUES.clear()
+    _SECRET_FIELD_NAMES.clear()
     for value in values or ():
         value = str(value or "")
         if len(value) >= MIN_SECRET_LENGTH and value.lower() not in UBIQUITOUS_VALUES:
@@ -204,20 +211,32 @@ def register_secret_values(values) -> None:
 
 def scrub_text(text: str) -> str:
     """`text` with every registered secret replaced, including a secret cut
-    off at either end of it (a truncated sample)."""
-    if not _FORMS or not text:
+    off at either end of it (a truncated sample).
+
+    Edge checks are bounded by the text's own length. The old unconditional
+    loop probed every prefix/suffix length of every form even on short
+    strings, so a typical observation (hundreds of short field values and a
+    few secrets) spent most of its time in `endswith`/`startswith` calls that
+    could not possibly match. Behaviour is otherwise identical.
+    """
+    if (not _FORMS or not text
+            or len(text) < MIN_SECRET_LENGTH):
         return text
     for form in _FORMS:
         if form in text:
             text = text.replace(form, SECRET_REDACTED)
-        for k in range(len(form) - 1, _PARTIAL_MIN - 1, -1):
-            if text.endswith(form[:k]):
-                text = text[:-k] + SECRET_REDACTED
-                break
-        for k in range(len(form) - 1, _PARTIAL_MIN - 1, -1):
-            if text.startswith(form[-k:]):
-                text = SECRET_REDACTED + text[k:]
-                break
+        max_k = min(len(form) - 1, len(text))
+        if max_k >= _PARTIAL_MIN:
+            for k in range(max_k, _PARTIAL_MIN - 1, -1):
+                if text.endswith(form[:k]):
+                    text = text[:-k] + SECRET_REDACTED
+                    break
+            max_k = min(len(form) - 1, len(text))
+            if max_k >= _PARTIAL_MIN:
+                for k in range(max_k, _PARTIAL_MIN - 1, -1):
+                    if text.startswith(form[-k:]):
+                        text = SECRET_REDACTED + text[k:]
+                        break
     return text
 
 
@@ -268,6 +287,47 @@ def register_operator_headers(names) -> None:
     for name in names or ():
         if name:
             _OPERATOR_HEADERS.add(str(name).strip().lower())
+
+
+def register_secret_field(name: Optional[str]) -> None:
+    """Remember a form field name the agent filled with a secret handle.
+
+    The value is redacted by NAME in captured request bodies (`fill_submit`)
+    rather than by global substring matching, so a short or ubiquitous
+    password never reaches the engine while "admin" in the username field or
+    in the page still survives untouched.
+    """
+    text = str(name or "").strip()
+    if text:
+        _SECRET_FIELD_NAMES.add(text)
+
+
+def redact_secret_fields(text: Optional[str]) -> str:
+    """Redact values of secret-handle fields in a form/JSON/multipart body."""
+    if not text or not _SECRET_FIELD_NAMES:
+        return text or ""
+    out = text
+    for name in sorted(_SECRET_FIELD_NAMES, key=len, reverse=True):
+        escaped = re.escape(name)
+        fields = [escaped]
+        encoded = re.escape(quote_plus(name))
+        if encoded != escaped:
+            fields.append(encoded)
+        for field in fields:
+            # application/x-www-form-urlencoded or query string fragment.
+            out = re.sub(
+                r"(?i)((?:^|[&;])(?:%s)=)([^&;]*)" % field,
+                lambda m: m.group(1) + SECRET_REDACTED, out)
+            # A JSON body (`{"password": "..."}`, escaped chars included).
+            out = re.sub(
+                r'(?i)("%s"\s*:\s*")(?:\\.|[^"\\])*(")' % field,
+                lambda m: m.group(1) + SECRET_REDACTED + m.group(2), out)
+            # multipart/form-data part: name="field", blank line, value.
+            out = re.sub(
+                r'(?is)(name="%s"[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n)'
+                r'(.*?)(?=\r?\n--)' % field,
+                lambda m: m.group(1) + SECRET_REDACTED, out)
+    return out
 
 
 def redact_headers(headers: dict[str, str]) -> dict[str, str]:

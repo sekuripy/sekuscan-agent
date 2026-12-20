@@ -81,6 +81,10 @@ def _keepalive_options() -> list[tuple]:
 TRANSIENT_STATUS = frozenset({502, 503, 504})
 #: How often a `202 finishing` completion is asked again.
 COMPLETE_POLL_S = 2.0
+#: Absolute ceiling on polling `202 finishing`. Report build can take minutes
+#: on a huge run, but an engine stuck returning 202 must not leave the agent
+#: polling forever (the callers' watchdogs are stopped before teardown/completion).
+COMPLETE_DEADLINE_S = 3600.0
 
 
 class _Unset:
@@ -177,7 +181,8 @@ class EngineClient:
         transport = None
         if not self._proxy and not any(
                 os.environ.get(name) for name in
-                ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
+                ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                 "ALL_PROXY", "all_proxy")):
             transport = httpx.HTTPTransport(
                 verify=self._verify, socket_options=_keepalive_options())
         return httpx.Client(timeout=self._timeout, proxy=self._proxy,
@@ -272,11 +277,16 @@ class EngineClient:
         body = CompleteRequest(reason=reason,
                                artifacts=artifacts or []).model_dump()
         headers = {**self._run_headers(), "X-Complete-Async": "1"}
+        started = time.monotonic()
         while True:
             status, data = self._post_status(
                 f"/v1/runs/{self.run_id}/complete", body, headers)
             if status != 202:
                 return _parse(CompleteResponse, data, "complete")
+            if time.monotonic() - started >= COMPLETE_DEADLINE_S:
+                raise EngineError(
+                    "completion did not finish within %ds (engine kept "
+                    "answering 202 finishing)" % int(COMPLETE_DEADLINE_S))
             time.sleep(COMPLETE_POLL_S)
 
     def stop_run(self, run_id: str, reason: str = "") -> StopResponse:
