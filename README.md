@@ -20,7 +20,7 @@ The agent only makes outbound connections. Nothing connects to it.
 | Python | 3.10 or newer. Every release is tested on 3.10 and 3.14. |
 | Browser | Chromium. The install steps below fetch it. The container image already has it. |
 | Network | Outbound HTTPS (port 443) to `api.sekuscan.com`, and access to the applications you scan. No inbound connections. |
-| Resources | About 2 CPUs and 1-2 GB of RAM. Large applications need more. Reports take a few hundred MB of disk. |
+| Resources | 2 CPUs and 3 GB of RAM for the agent. 2 GB is the minimum: a large scan finishes in it, but the browser can run out of memory and restart. If the application you scan runs on the same machine, add what it needs. A large scan writes about 1 GB of reports. |
 | User | A normal user account. Do not run the agent as root. |
 | Licence | A SekuScan API key. Each host you scan must be verified for your licence. Loopback targets (127.0.0.1) need no verification. |
 
