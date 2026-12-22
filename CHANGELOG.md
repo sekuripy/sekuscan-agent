@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.27
+
+- The agent needs about a third less memory on a large scan. The browser is told to free the
+  pages it has left, and its driver keeps smaller buffers.
+- A page that has finished is no longer waited for. When the page itself
+  shows that nothing is left to run, the agent moves on at once. Any doubt
+  keeps the full wait.
+- A target name whose IPv6 address does not answer no longer costs 0.3
+  seconds on every new connection.
+- A page that failed to answer once was requested at most once per second
+  for the rest of the scan. It now gets its speed back when it answers. A
+  limit the target states itself (429) is still kept.
+- In a single-page application, a proof for a link such as `/#/search?q=...`
+  now always loads the page afresh, as it does for whoever follows the link.
+- Failed background requests of a form no longer make the agent skip the
+  page the form is on.
+- A form that replaces the page is noticed about 0.1 seconds sooner.
+
 ## 0.2.26
 
 - Form tests that name their submit button work again. In 0.2.25 almost

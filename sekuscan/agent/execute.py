@@ -650,8 +650,8 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
     page = session.page
     current_base, here = urldefrag(page.url or "")
     target_base, fragment = urldefrag(url)
-    if target_base == current_base and (fragment.startswith(("/", "!/"))
-                                        or (here and not fragment)):
+    if (target_base == current_base and not directive.probe_id
+            and (fragment.startswith(("/", "!/")) or (here and not fragment))):
         # Hash routers are same-document navigations. Calling page.goto() for
         # them can wait for a document event that will never arrive, and the
         # old reload fallback turns a cheap route change into a full reload.
@@ -663,6 +663,12 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
         # that is a reload. Taken for a route change it did nothing, and the
         # XSS "did it stick after a clean reload" read the answer to its own
         # form submit (same URL) back as stored input.
+        #
+        # A PROBE (`probe_id`) is never taken for a route change: whoever
+        # follows its link gets a fresh document, and a router that is
+        # already on that route does not read its parameters again. Which of
+        # the two a proof got used to depend on the page before it, and a
+        # real XSS came and went with that.
         #
         # Same reasoning as `_click`'s network-idle skip below: a hash-route
         # change is a client-side route change, not a real document load - a
@@ -1615,12 +1621,18 @@ def _settle(page: Any, extra_ms: int = 0,
     Deliberately NOT fast-pathed, both conservative on purpose:
 
     * `wait_network_idle=False` call sites - a hash-route change and a click
-      that must not wait for a live SPA's polling to go quiet. They already
-      skip the expensive wait.
+      that must not wait for a live SPA's polling to go quiet. They keep the
+      fixed wait, cut short only when the document can show that nothing is
+      left to run (`settle.idle_settle`).
     * `extra_ms > 0` - the submit-heavy directives, which carry an extra 400ms
       because a form submission's own navigation and re-render are the case a
       settle is most likely to cut short.
     """
+    if (ENABLE_FAST_SETTLE and not wait_network_idle and not extra_ms
+            and settle.mode_for(settle.origin_of(
+                getattr(page, "url", "") or "")) == "fast"):
+        settle.idle_settle(page, SETTLE_MS)
+        return
     if not ENABLE_FAST_SETTLE or not wait_network_idle or extra_ms:
         _slow_settle(page, extra_ms, wait_network_idle)
         return
@@ -2100,6 +2112,8 @@ def _rate_limit_pause(host: str, status: Optional[int],
     """
     if not unanswered and status not in _RATE_LIMIT_STATUSES:
         _rate_limit_streak.pop(host, None)
+        if status is not None:
+            pacing.answered(url)
         return 0.0
     asked = _retry_after_seconds(headers)
     if not unanswered and status == 503 and asked is None:
@@ -2107,7 +2121,7 @@ def _rate_limit_pause(host: str, status: Optional[int],
     streak = _rate_limit_streak.get(host, 0) + 1
     _rate_limit_streak[host] = streak
     if url:
-        pacing.learn(url, asked or 1.0)
+        pacing.learn(url, asked or 1.0, silent=unanswered)
     if asked is not None:
         return min(asked, _RATE_LIMIT_MAX_SLEEP_S)
     # No guidance given: back off geometrically from a small base.

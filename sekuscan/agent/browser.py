@@ -26,6 +26,7 @@ from ..protocol.models import (AGENT_VERSION, CaptureRules, ConsoleEvent,
                                NetworkEvent, ScopeRules, StateSnapshot,
                                page_set_header)
 from ..protocol import grpcweb
+from . import driver_env
 from . import relay as relaymod
 from .bodies import decode_body, is_streaming_body
 from .interaction import registry_script
@@ -630,6 +631,7 @@ class BrowserSession:
             self._prior_node_ca = os.environ.get("NODE_EXTRA_CA_CERTS")
             self._set_node_ca = True
             os.environ["NODE_EXTRA_CA_CERTS"] = self.ca_cert_path
+        driver_env.prepare()
         self._pw = sync_playwright().start()
         launcher = getattr(self._pw, self.browser_name)
         # No `proxy=` here, deliberately. Some older Chromium builds ignore a

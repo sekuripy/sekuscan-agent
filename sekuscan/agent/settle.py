@@ -62,6 +62,15 @@ except Exception:  # pragma: no cover - playwright absent
 # correctness for script-rendered pages; calibration does.
 NET_QUIET_MS = 60
 DOM_QUIET_MS = 60
+# The same two windows when the document can show that nothing is left to run
+# (`__sksIdle`, installed by `INFLIGHT_SCRIPT`): no pending timer, frame
+# callback, request, navigation or animation, no worker/socket/observer or
+# other source this file does not follow to its end, and no markup that fires
+# by itself after load (autofocus, media, an unknown `on*` handler). The full
+# windows exist to notice work nobody announced; with every source accounted
+# for there is none, and waiting them out was most of what a page visit cost.
+# ANY doubt keeps the full windows, and calibration compares the result with
+# the slow path exactly as before. 0 turns it off.
 # A one-shot timer scheduled before we looked, due within this long, is
 # pending work: it has not run yet and it is going to. For example, a page can
 # ship a placeholder and a script that replaces it with a form and a link some
@@ -103,6 +112,8 @@ def _tunable(name: str, default: int) -> int:
         return default
 
 
+# See the note on the two windows above.
+IDLE_QUIET_MS = _tunable("SEKUSCAN_IDLE_QUIET_MS", 10)
 LATE_TIMER_MAX_MS = _tunable("SEKUSCAN_LATE_TIMER_MAX_MS", 1500)
 LATE_TIMER_BUDGET_MS = _tunable("SEKUSCAN_LATE_TIMER_BUDGET_MS", 1200)
 # Never wait longer than the slow path would have, so the fast path can
@@ -158,7 +169,7 @@ _SHAPE_SCRIPT = """
 # on every navigation (see `browser.py`). Deliberately additive and
 # defensive: a page that replaces `fetch` itself still works, it just stops
 # being counted, and the DOM-quiescence half still applies.
-INFLIGHT_SCRIPT = """
+INFLIGHT_SCRIPT = r"""
 (() => {
   if (window.__sksInflight !== undefined) return;
   window.__sksInflight = 0;
@@ -230,7 +241,7 @@ INFLIGHT_SCRIPT = """
       let p;
       try { p = of.apply(this, arguments); }
       catch (e) { window.__sksInflight--; throw e; }
-      return p.finally(() => { window.__sksInflight--; });
+      return p.finally(() => { window.__sksInflight--; window.__sksNetAt = Date.now(); });
     };
   }
   const X = window.XMLHttpRequest;
@@ -239,12 +250,157 @@ INFLIGHT_SCRIPT = """
     X.prototype.send = function () {
       window.__sksInflight++;
       let done = false;
-      const drop = () => { if (!done) { done = true; window.__sksInflight--; } };
+      const drop = () => { if (!done) { done = true; window.__sksInflight--; window.__sksNetAt = Date.now(); } };
       this.addEventListener('loadend', drop);
       try { return send.apply(this, arguments); }
       catch (e) { drop(); throw e; }
     };
   }
+
+  // -- "nothing is left to run" ---------------------------------------------
+  // `__sksIdle()` answers true only when every way this document could still
+  // change by itself is accounted for. Sources followed to their end (timers,
+  // XHR, frame callbacks) are counted; everything else asynchronous sets
+  // `loose` for good. A request keeps the full window for 60 ms after it
+  // ends: a `fetch` body is read later, and the capture has to hear of it.
+  let loose = false, looseAt = 0, frames = 0, leaving = false;
+  const doubt = () => { loose = true; };
+  const wrap = (owner, name, note) => {
+    try {
+      const f = owner && owner[name];
+      if (typeof f !== 'function') return;
+      owner[name] = new Proxy(f, {
+        apply(t, self, args) { note(); return Reflect.apply(t, self, args); },
+        construct(t, args, nt) { note(); return Reflect.construct(t, args, nt); }
+      });
+    } catch (e) { loose = true; }
+  };
+  const proto = (name) => window[name] && window[name].prototype;
+  for (const n of ['setInterval', 'requestIdleCallback', 'postMessage',
+                   'createImageBitmap', 'Image', 'Audio',
+                   'Worker', 'SharedWorker', 'WebSocket', 'WebSocketStream',
+                   'WebTransport', 'EventSource', 'BroadcastChannel',
+                   'MessageChannel', 'IntersectionObserver', 'ResizeObserver',
+                   'PerformanceObserver', 'ReportingObserver', 'FileReader',
+                   'RTCPeerConnection', 'FontFace', 'Notification',
+                   'SpeechSynthesisUtterance', 'AudioContext', 'showOpenFilePicker'])
+    wrap(window, n, doubt);
+  for (const [o, names] of [
+      [proto('SubtleCrypto'), null], [proto('IDBFactory'), null],
+      [proto('CacheStorage'), null], [proto('Clipboard'), null],
+      [proto('LockManager'), null], [proto('Permissions'), null],
+      [proto('StorageManager'), null], [proto('ServiceWorkerContainer'), null],
+      [proto('Geolocation'), null], [proto('MediaDevices'), null],
+      [proto('CookieStore'), null], [proto('Scheduler'), null],
+      [proto('CredentialsContainer'), null], [window.WebAssembly, null],
+      [proto('Blob'), ['text', 'arrayBuffer', 'bytes', 'stream']],
+      [proto('FontFaceSet'), ['load']],
+      [proto('Element'), ['attachShadow', 'animate', 'requestFullscreen',
+                          'scrollIntoView']],
+      [proto('HTMLElement'), ['showPopover', 'togglePopover']],
+      [proto('Document'), ['startViewTransition']],
+      [proto('HTMLImageElement'), ['decode']],
+      [proto('HTMLMediaElement'), ['play', 'load']],
+      [proto('NavigationPreloadManager'), null]]) {
+    if (!o) continue;
+    for (const n of names || Object.getOwnPropertyNames(o)) {
+      const d = Object.getOwnPropertyDescriptor(o, n);
+      if (n !== 'constructor' && d && typeof d.value === 'function')
+        wrap(o, n, doubt);
+    }
+  }
+  // An element that loads something announces its end only to its own
+  // handlers, and one created by script is not covered by the load event.
+  const LOADS = /^(script|img|image|iframe|frame|link|style|video|audio|source|track|object|embed|input|dialog|details)$/i;
+  try {
+    const ce = Document.prototype.createElement;
+    Document.prototype.createElement = function (tag) {
+      if (LOADS.test(String(tag)) && !/^(input|style)$/i.test(String(tag)))
+        loose = true;
+      return ce.apply(this, arguments);
+    };
+  } catch (e) { loose = true; }
+  const raf = window.requestAnimationFrame;
+  const caf = window.cancelAnimationFrame;
+  if (raf) {
+    const live = new Set();
+    window.requestAnimationFrame = function (fn) {
+      if (typeof fn !== 'function') return raf.apply(this, arguments);
+      let id;
+      id = raf.call(window, function (t) {
+        if (live.delete(id)) frames--;
+        return fn.call(this, t);
+      });
+      live.add(id); frames++;
+      return id;
+    };
+    window.cancelAnimationFrame = function (id) {
+      if (live.delete(id)) frames--;
+      return caf.apply(window, arguments);
+    };
+  }
+  // A navigation the document has asked for but not started: a submission
+  // and a followed link are queued by the browser, not run inside the click.
+  const leave = () => { leaving = true; };
+  try { window.navigation.addEventListener('navigate', leave); }
+  catch (e) { loose = true; }
+  window.addEventListener('beforeunload', leave);
+  // First in the capture phase, so no page handler can hide the event, and
+  // judged later, when every handler has had its chance to cancel it.
+  let pendingEvents = [];
+  const note = (e) => { if (pendingEvents.length < 50) pendingEvents.push(e); else loose = true; };
+  window.addEventListener('submit', (e) => { looseAt = Date.now(); note(e); }, true);
+  window.addEventListener('click', (e) => {
+    const path = e.composedPath ? e.composedPath() : [e.target];
+    if (path.some((n) => n && n.matches && n.matches('a[href],area[href]'))) note(e);
+    if (path.some((n) => n && n.matches && n.matches('summary,[popovertarget],[commandfor]')))
+      loose = true;
+  }, true);
+  wrap(proto('HTMLFormElement'), 'submit', leave);
+  wrap(proto('HTMLFormElement'), 'requestSubmit', leave);
+  const GESTURE = /^on(click|dblclick|submit|reset|change|input|key\w+|mouse\w+|pointer\w+|touch\w+|drag\w*|drop|contextmenu|wheel|copy|cut|paste|beforeunload|unload|pagehide|select|invalid|search)$/;
+  const SELF = 'video,audio,object,embed,iframe,frame,marquee,[autofocus],'
+    + 'meta[http-equiv=refresh i],script[type=module],img[loading=lazy],'
+    + 'animate,set,animateTransform,animateMotion,details[open],dialog[open],'
+    + 'portal,fencedframe,[popover]';
+  let scanned = null, inert = false, stamp = 0;
+  const markup = () => {
+    const all = document.getElementsByTagName('*');
+    if (all.length > 4000 || document.querySelector(SELF)) return false;
+    for (const el of all) {
+      if (el.shadowRoot) return false;
+      for (const a of el.attributes)
+        if (a.name.length > 2 && a.name.charCodeAt(0) === 111
+            && a.name.charCodeAt(1) === 110 && !GESTURE.test(a.name)
+            && !(a.name === 'onload' && (el === document.body)))
+          return false;
+      if (el.localName === 'script' && !el.src && /\bimport\s*\(/.test(el.text))
+        return false;
+      if (el.localName === 'img' && !el.complete) return false;
+    }
+    return true;
+  };
+  const idle = (mutatedAt) => {
+    for (const e of pendingEvents) if (!e.defaultPrevented) leaving = true;
+    pendingEvents = [];
+    if (loose || leaving || frames > 0 || (window.__sksTimers || 0) > 0
+        || (window.__sksInflight || 0) > 0
+        || document.readyState !== 'complete'
+        || Date.now() - Math.max(looseAt, window.__sksNetAt || 0) < 60) return false;
+    try {
+      if (document.getAnimations().length
+          || (navigator.serviceWorker && navigator.serviceWorker.controller))
+        return false;
+      if (scanned !== document || stamp !== mutatedAt) {
+        inert = markup(); scanned = document; stamp = mutatedAt;
+      }
+      return inert;
+    } catch (e) { return false; }
+  };
+  try {
+    Object.defineProperty(window, '__sksIdle', {value: idle});
+    Object.defineProperty(window, '__sksLeaving', {value: () => leaving});
+  } catch (e) {}
 })();
 """
 
@@ -277,12 +433,17 @@ _SETTLE_SCRIPT = """
     // separate timer budget lasts - a chain of them must not hold the
     // navigation open, and the quiescence rules still have to be met after.
     if ((window.__sksTimers || 0) > 0 && now < timerDeadline) lastBusy = now;
-    if (document.readyState === 'complete'
-        && now - lastBusy >= cfg.net
-        && now - lastMutation >= cfg.dom) { stop(now - start); return; }
+    const quiet = Math.min(now - lastBusy, now - lastMutation);
+    // Nothing left that could change the page: the short window.
+    const sure = cfg.idle > 0 && typeof window.__sksIdle === 'function'
+        && window.__sksIdle(lastMutation);
+    if (document.readyState === 'complete' && (sure ? quiet >= cfg.idle
+        : now - lastBusy >= cfg.net && now - lastMutation >= cfg.dom)) {
+      stop(now - start); return;
+    }
     if (now - start >= cfg.max) { stop(now - start); return; }
     const schedule = window.__sksNativeSetTimeout || window.setTimeout;
-    schedule(tick, 15);
+    schedule(tick, sure ? Math.max(1, cfg.idle - quiet) : 15);
   };
   tick();
 })
@@ -458,13 +619,67 @@ def fast_settle(page: Any) -> Optional[float]:
         started = time.monotonic()
         page.evaluate(_SETTLE_SCRIPT,
                       {"net": NET_QUIET_MS, "dom": DOM_QUIET_MS,
-                       "max": FAST_MAX_MS,
+                       "idle": IDLE_QUIET_MS, "max": FAST_MAX_MS,
                        "timerBudget": LATE_TIMER_BUDGET_MS})
         return (time.monotonic() - started) * 1000.0
     except Exception as exc:
         log.debug("settle: fast path unavailable (%s), using the full wait",
                   type(exc).__name__)
         return None
+
+
+_IDLE_ONLY_SCRIPT = """
+(cfg) => new Promise(resolve => {
+  // No timers in this document (CSP sandbox): the caller keeps its own wait.
+  if (window.__sksTimersOk !== true || typeof window.__sksIdle !== 'function'
+      || !window.__sksNativeSetTimeout) { resolve(false); return; }
+  const start = Date.now();
+  let last = start;
+  const seen = new MutationObserver(() => { last = Date.now(); });
+  seen.observe(document, {childList: true, subtree: true, attributes: true,
+                          characterData: true});
+  const tick = () => {
+    const now = Date.now();
+    const sure = window.__sksIdle(last);
+    if ((sure && now - last >= cfg.idle) || now - start >= cfg.max) {
+      seen.disconnect(); resolve(true); return;
+    }
+    window.__sksNativeSetTimeout(tick, sure ? Math.max(1, cfg.idle - (now - last)) : 10);
+  };
+  tick();
+})
+"""
+
+
+def idle_settle(page: Any, cap_ms: int) -> None:
+    """`cap_ms` of waiting, ended early only by a document that can show
+    nothing is left to run. Whatever goes wrong, the full wait is served."""
+    started = time.monotonic()
+
+    def left_ms() -> float:
+        return cap_ms - (time.monotonic() - started) * 1000.0
+
+    while IDLE_QUIET_MS > 0 and left_ms() > 1:
+        try:
+            if _ask(page, _IDLE_ONLY_SCRIPT, {
+                    "idle": IDLE_QUIET_MS, "max": left_ms()},
+                    left_ms()) is True:
+                return
+            break
+        except Exception as exc:
+            # The document was replaced under the question: the click
+            # navigated. Ask the new one, inside the same cap.
+            log.debug("settle: idle check interrupted (%s)", type(exc).__name__)
+            try:
+                page.wait_for_load_state("domcontentloaded",
+                                         timeout=max(1.0, left_ms()))
+            except Exception:
+                break
+    if left_ms() > 0:
+        try:
+            page.wait_for_timeout(left_ms())
+        except Exception:
+            time.sleep(max(0.0, left_ms()) / 1000.0)
 
 
 # -- the interaction case --------------------------------------------------
@@ -495,16 +710,44 @@ _INTERACTION_POLL_MS = 20
 
 _INTERACTION_MARK_SCRIPT = "(t) => { window.__sksInteractionDoc = t; }"
 
-# Every way a submission announces itself, in one round trip, as a predicate
-# (`wait_for_function` polls it itself and does not want a value read back):
-# true once any of the three has fired.
+# Every way a submission announces itself, as a predicate: true once any of
+# the three has fired, or once the document can show that nothing was started
+# at all (`__sksIdle`), which ends the grace early.
 _INTERACTION_OBSERVE_PREDICATE = """
-(token) => (
+([token, idle]) => (
   window.__sksInteractionDoc !== token
   || document.readyState !== 'complete'
   || (window.__sksInflight || 0) > 0
+  || (window.__sksIdle !== undefined && idle > 0 && window.__sksIdle(0))
 )
 """
+
+# The same question asked by the document itself. `wait_for_function` sleeps
+# a fixed 100 ms when the document it polls is replaced, which is what a
+# native submit does every time; this evaluation is rejected at that moment.
+# `null`: no timers in this document, so it cannot wait at all.
+_INTERACTION_OBSERVE_SCRIPT = """
+([token, idle, grace, poll]) => new Promise(resolve => {
+  const later = window.__sksNativeSetTimeout;
+  if (window.__sksTimersOk !== true || !later) { resolve(null); return; }
+  const seen = %s, start = Date.now();
+  const tick = () => {
+    if (seen([token, idle])) { resolve(true); return; }
+    if (Date.now() - start >= grace) { resolve(false); return; }
+    later(tick, poll);
+  };
+  tick();
+})
+""" % _INTERACTION_OBSERVE_PREDICATE.strip()
+
+
+def _ask(page: Any, script: str, arg: Any, timeout_ms: float) -> Any:
+    """`page.evaluate`, but bounded while there is no document to ask: an
+    answer whose headers came and whose body did not leaves the page without
+    one, and `page.evaluate` has no timeout."""
+    return page.locator(":root").evaluate(
+        "(root, arg) => (%s)(arg)" % script.strip(), arg,
+        timeout=max(1.0, timeout_ms))
 
 
 def mark_before_interaction(page: Any) -> Optional[str]:
@@ -537,22 +780,28 @@ def settle_after_interaction(page: Any, token: str,
     # can never outlast the cap it is bounded by.
     grace_ms = min(INTERACTION_START_GRACE_MS, cap_ms)
     observed = False
+    answer = None
     try:
-        # Bounded even if the page is stuck mid-navigation: this is a real
-        # CDP timer, not a Python-side one, so it fires regardless of what the
-        # greenlet is blocked on.
-        page.wait_for_function(_INTERACTION_OBSERVE_PREDICATE, arg=token,
-                               timeout=max(1, grace_ms),
-                               polling=_INTERACTION_POLL_MS)
-        observed = True
-    except _INTERACTION_TIMEOUT_EXCS:
-        # Nothing observable happened within the grace window.
-        observed = False
+        answer = _ask(page, _INTERACTION_OBSERVE_SCRIPT,
+                      [token, IDLE_QUIET_MS, grace_ms, _INTERACTION_POLL_MS],
+                      grace_ms)
     except Exception:
-        # The execution context went away underneath us (or the page never
-        # had one to evaluate against), which IS the observation: the
-        # document is being replaced.
-        observed = True
+        # The document went away underneath us, or there is none yet to ask,
+        # which IS the observation: it is being replaced.
+        answer = True
+    observed = answer is True
+    if answer is None:
+        try:
+            page.wait_for_function(_INTERACTION_OBSERVE_PREDICATE,
+                                   arg=[token, IDLE_QUIET_MS],
+                                   timeout=max(1, grace_ms),
+                                   polling=_INTERACTION_POLL_MS)
+            observed = True
+        except _INTERACTION_TIMEOUT_EXCS:
+            # Nothing observable happened within the grace window.
+            observed = False
+        except Exception:
+            observed = True
 
     remaining_ms = (deadline - time.monotonic()) * 1000.0
     if remaining_ms <= 0:
@@ -578,12 +827,13 @@ def settle_after_interaction(page: Any, token: str,
         remaining_ms = (deadline - time.monotonic()) * 1000.0
     if not stuck and remaining_ms > 0:
         try:
-            page.evaluate(_SETTLE_SCRIPT,
-                          {"net": NET_QUIET_MS, "dom": DOM_QUIET_MS,
-                           "max": max(1.0, remaining_ms),
-                           # the interaction settle is already capped by its
-                           # own call site; do not add a second budget on top
-                           "timerBudget": 0})
+            _ask(page, _SETTLE_SCRIPT,
+                 {"net": NET_QUIET_MS, "dom": DOM_QUIET_MS,
+                  "idle": IDLE_QUIET_MS,
+                  "max": max(1.0, remaining_ms),
+                  # the interaction settle is already capped by its own
+                  # call site; do not add a second budget on top
+                  "timerBudget": 0}, remaining_ms)
         except Exception as exc:
             log.debug("settle: interaction quiet wait unavailable (%s)",
                       type(exc).__name__)

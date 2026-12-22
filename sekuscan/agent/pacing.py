@@ -42,6 +42,11 @@ _next_slot: dict[str, float] = {}
 #: corpus's `/rl/`, 6 per second, drew ~55 429s per run against a bound of 40).
 _learned: dict[str, float] = {}
 _learned_at: dict[str, float] = {}
+#: The learned ceilings that came from silence (no answer at all), not from a
+#: refusal. Silence is evidence only while it lasts - see `answered`.
+_silent: set[str] = set()
+#: Past this a ceiling learned from silence no longer binds and is dropped.
+_RECOVERED_RPS = 64.0
 #: A learned ceiling never drops below this. Without it five refusals halved
 #: the hostile corpus's `/rl/` to 0.22/s and one run took 873 s instead of
 #: ~190. Below this the reactive pause in `execute._rate_limit_pause`, which
@@ -62,6 +67,7 @@ def configure(max_rps: float) -> None:
         _next_slot.clear()
         _learned.clear()
         _learned_at.clear()
+        _silent.clear()
         _recent.clear()
 
 
@@ -88,13 +94,15 @@ def scope_key(url: str) -> str:
     return host + path
 
 
-def learn(url: str, window_s: float) -> None:
+def learn(url: str, window_s: float, silent: bool = False) -> None:
     """The target refused a request to `url`: pace that scope from now on.
 
     It let through fewer than we sent in its window, so the ceiling is half
     of what was admitted - halved again on every further refusal, and never
     raised during the run (ponytail: no decay; a limiter that relaxes later
-    keeps us slower than necessary for the rest of the scan).
+    keeps us slower than necessary for the rest of the scan). `silent`: the
+    target did not refuse, it did not answer; that ceiling is given back by
+    `answered`.
     """
     key = scope_key(url)
     if not key:
@@ -103,6 +111,10 @@ def learn(url: str, window_s: float) -> None:
     now = time.monotonic()
     with _lock:
         prev, since = _learned.get(key), _learned_at.get(key, 0.0)
+        if silent and prev is None:
+            _silent.add(key)
+        elif not silent:
+            _silent.discard(key)
         if prev is not None:
             # A refusal inside the window the ceiling was learned in is the
             # same burst; one AFTER it means the ceiling is still too high.
@@ -113,6 +125,28 @@ def learn(url: str, window_s: float) -> None:
         sent = sum(1 for t in _recent.get(key, ()) if now - t <= window)
         _learned[key] = max(MIN_LEARNED_RPS, max(1, sent - 1) / window / 2.0)
         _learned_at[key] = now
+
+
+def answered(url: str) -> None:
+    """`url` answered normally: double a ceiling learned from silence, and
+    drop it once it no longer binds.
+
+    One malformed request the server closed without a word used to pace its
+    path at 1/s for the rest of the run: two such pages were 48 s of a 208 s
+    scan. A target that is really down does not answer, so it keeps the
+    ceiling. One learned from a 429 is a stated limit and is never raised.
+    """
+    if not _silent:
+        return
+    key = scope_key(url)
+    with _lock:
+        if key not in _silent:
+            return
+        _learned[key] *= 2.0
+        if _learned[key] >= _RECOVERED_RPS:
+            _silent.discard(key)
+            _learned.pop(key)
+            _learned_at.pop(key, None)
 
 
 def enabled() -> bool:

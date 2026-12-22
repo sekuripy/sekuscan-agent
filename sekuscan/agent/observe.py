@@ -714,6 +714,22 @@ def _blank_state(session: "BrowserSession", http_status: Optional[int],
         blank=True)
 
 
+# A renderer that keeps loading pages does not collect the old documents until
+# it is short of memory: 600 pages of a plain server-rendered site reached
+# 730 MB, and stayed under 60 MB with a collection every 25 (16 ms each).
+_GC_EVERY = 25
+
+
+def _collect_garbage(session: BrowserSession) -> None:
+    seen = session.__dict__.get("_observed_pages", 0) + 1
+    session.__dict__["_observed_pages"] = seen
+    if seen % _GC_EVERY == 0:
+        try:
+            session.page.request_gc()
+        except Exception:  # older Playwright, or the page has just gone
+            log.debug("renderer collection failed", exc_info=True)
+
+
 def observe_state(session: BrowserSession, capture: CaptureRules,
                   http_status: Optional[int] = None,
                   requested_url: Optional[str] = None,
@@ -721,8 +737,11 @@ def observe_state(session: BrowserSession, capture: CaptureRules,
     """Collect and package the current page, never letting a hostile DOM
     shape abort the scan step."""
     try:
-        return _observe_state_inner(session, capture, http_status,
-                                    requested_url, load_error)
+        state = _observe_state_inner(session, capture, http_status,
+                                     requested_url, load_error)
+        if not state.blank:  # the page has just answered, so it is not hung
+            _collect_garbage(session)
+        return state
     except Exception as exc:
         log.debug("dom collection failed", exc_info=True)
         return _blank_state(session, http_status, requested_url,

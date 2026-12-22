@@ -43,7 +43,7 @@ import logging
 import threading
 import time
 
-from . import pacing, transient
+from . import driver_env, pacing, transient
 from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -118,6 +118,7 @@ class AsyncProbeWorker:
 
     async def _init_driver(self) -> None:
         from playwright.async_api import async_playwright
+        driver_env.prepare()
         self._pw = await async_playwright().start()
 
     def stop(self) -> None:

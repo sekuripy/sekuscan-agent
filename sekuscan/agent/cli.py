@@ -819,6 +819,12 @@ class EndpointBreaker:
         """
         if probe_ok is None:
             return
+        if not probe_ok and directive.kind in ("fill_submit", "upload_file"):
+            # A browser submission reports whatever request the page made,
+            # often to another path and often aborted by the page itself. In
+            # a single-page application every form lives on `/`: five of
+            # those retired the whole application, XSS proofs included.
+            return
         key = self.key(directive)
         if key is None:
             return
