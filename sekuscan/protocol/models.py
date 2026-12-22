@@ -33,7 +33,7 @@ PROTOCOL_VERSION = "0.1"
 #:
 #: `bin/sekuscan-agent-export` reads this line to stamp the published wheel,
 #: so keep it a plain string literal on one line.
-VERSION = "0.2.27"
+VERSION = "0.2.28"
 
 #: The report sections the agent reads after saving the report. The engine
 #: stores them apart and serves them on `report.json?sections=`, so the agent
@@ -612,6 +612,9 @@ class ActionResult(BaseModel):
     ok: bool = True
     error: Optional[str] = None
     elapsed_ms: Optional[int] = None
+    #: How long the agent's own pacing held this step back (a request rate it
+    #: learned, `--max-rps`, a backoff). A batch puts it on its first member.
+    held_ms: Optional[int] = None
     refused_reason: Optional[str] = None
     detail: dict[str, Any] = Field(default_factory=dict)
 
@@ -657,6 +660,9 @@ class Observation(BaseModel):
     # while this observation is absorbed. An older agent never sets it and is
     # never sent `ahead`.
     pipeline: bool = False
+    # How long the agent has stood waiting for the engine since the run began
+    # (round trip plus the engine's work, only while nothing else ran).
+    waited_ms: Optional[int] = None
     # New mail for `RunCreateRequest.mailbox_address`, read by the agent from
     # the operator's mailbox since the last observation.
     mail: list[MailMessage] = Field(default_factory=list)

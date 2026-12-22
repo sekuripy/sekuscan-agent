@@ -566,6 +566,7 @@ def execute(session: BrowserSession, directive: Directive, guard: ScopeGuard,
     outcome.action_result.directive_id = directive.id
     outcome.action_result.kind = kind
     outcome.action_result.elapsed_ms = int((time.monotonic() - started) * 1000)
+    outcome.action_result.held_ms = pacing.take_held_ms()
 
     if directive.screenshot and capture.screenshots and kind != "probe_http":
         path = os.path.join(out_dir, "screenshots", f"{seq:04d}-{kind}.png")
@@ -637,6 +638,7 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
     # times out silently reduces coverage.
     wait = pacing.claim(_host_of(url), url)
     if wait:
+        pacing.note_held(wait)
         time.sleep(wait)
     if directive.bypass_csp:
         # One navigation with the page's CSP not enforced, always switched
@@ -1816,6 +1818,10 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
     target = parsed.path or "/"
     if parsed.query:
         target += "?" + parsed.query
+    # Literal means the delimiters. `http.client` refuses a space or a
+    # non-ASCII character outright, and a request line cannot carry one: such
+    # a probe was never sent, and its "failure" slowed the scan down.
+    target = re.sub(r"[^!-~]+", lambda bad: quote(bad.group()), target)
     headers = (dict(session.extra_headers)
                if session.extra_headers and not directive.anonymous
                and session.credentials_allowed(directive.url) else {})
@@ -1832,6 +1838,7 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
 
     wait = pacing.claim(_host_of(directive.url), directive.url)
     if wait:
+        pacing.note_held(wait)
         time.sleep(wait)
     started = time.monotonic()
     connection = None
@@ -1891,6 +1898,7 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
         pause = _rate_limit_pause(_host_of(directive.url), response.status,
                                   response_headers, url=directive.url)
         if pause > 0:
+            pacing.note_held(pause)
             time.sleep(pause)
         probe = ProbeResponse(
             url=directive.url, status=response.status, ok=True,
@@ -2152,6 +2160,7 @@ def _pause_after_no_answer(url: str) -> None:
     pause = _rate_limit_pause(_host_of(url), None, {}, url=url,
                               unanswered=True)
     if pause > 0:
+        pacing.note_held(pause)
         time.sleep(pause)
 
 
@@ -2290,6 +2299,7 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
             for attempt in range(len(transient.RETRY_DELAYS_S) + 1):
                 wait = pacing.claim(_host_of(url), url)
                 if wait:
+                    pacing.note_held(wait)
                     time.sleep(wait)
                 # Start the clock only once the request is actually sent:
                 # pacing waits, capture_from's extra fetch and retry backoff
@@ -2412,6 +2422,7 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
     pause = _rate_limit_pause(_host_of(response.url), response.status, headers,
                               url=response.url)
     if pause > 0:
+        pacing.note_held(pause)
         time.sleep(pause)
     if response.status == 429 and not retried and not redirected:
         # The target refused to process it - send it once more after the
@@ -2512,6 +2523,11 @@ def _build_probe_spec(session: BrowserSession, directive: Directive
         "body_has_secret": _has_secret_handle(directive.body),
         # No session cookies: the worker sends it through its own context.
         "anonymous": bool(directive.anonymous),
+        # A lost answer may be asked for again (`async_probe._Batch`): only a
+        # read, and never a probe that reads the clock.
+        "may_repeat": (str(directive.effect or "read") == "read"
+                       and not directive.timeout_ms
+                       and not _has_secret_handle(directive.body)),
     }
     return spec, None
 
@@ -2582,6 +2598,7 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
     url = raw.get("url") or spec["url"]
     pause = _rate_limit_pause(_host_of(url), status, headers, url=url)
     if pause > 0:
+        pacing.note_held(pause)
         time.sleep(pause)
     final_kwargs = {"method": raw.get("final_method") or spec["method"],
                     "headers": (raw["final_headers"] if "final_headers" in raw
@@ -2856,6 +2873,7 @@ def _probe_page_context(session: BrowserSession, directive: Directive,
         page_pause = _rate_limit_pause(_host_of(page_url), status, headers,
                                        url=page_url)
         if page_pause > 0:
+            pacing.note_held(page_pause)
             time.sleep(page_pause)
         probe = ProbeResponse(
             url=str(raw.get("url") or directive.url or ""), status=status,
@@ -3052,6 +3070,7 @@ def _probe_ws(session: BrowserSession, directive: Directive,
     raw_request = _ws_raw_request(url, headers, origin, directive.body)
     wait = pacing.claim(_host_of(url), url)
     if wait:
+        pacing.note_held(wait)
         time.sleep(wait)
 
     # Never follow a handshake redirect: the hop would carry these credentials
@@ -3076,6 +3095,7 @@ def _probe_ws(session: BrowserSession, directive: Directive,
         pause = _rate_limit_pause(_host_of(url), exc.status_code, exc_headers,
                                   url=url)
         if pause > 0:
+            pacing.note_held(pause)
             time.sleep(pause)
         probe = ProbeResponse(
             url=url, status=exc.status_code, ok=True,
@@ -3151,6 +3171,7 @@ def _probe_ws(session: BrowserSession, directive: Directive,
     else:
         pause = _rate_limit_pause(_host_of(url), status, {}, url=url)
         if pause > 0:
+            pacing.note_held(pause)
             time.sleep(pause)
     probe = ProbeResponse(
         url=url, status=status, ok=True, body_sample=body, body_length=len(reply),

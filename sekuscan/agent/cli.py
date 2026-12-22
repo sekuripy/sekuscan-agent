@@ -1405,6 +1405,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     pipeline = os.environ.get("SEKUSCAN_PIPELINE", "1") != "0"
     pipe_pool: Optional[ThreadPoolExecutor] = None
     inflight: Optional[Future] = None
+    engine_wait_s = 0.0     # this thread idle, waiting for the engine
     held: list[StepResponse] = []
     _iso_incidents = 0
     _iso_safety_reported = 0
@@ -1627,13 +1628,16 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 break
             try:
                 if inflight is not None and (obs is not None or not held):
+                    asked_at = time.monotonic()
                     held.extend(_pipe_split(inflight.result()))
+                    engine_wait_s += time.monotonic() - asked_at
                     inflight = None
                 if held:
                     resp = held.pop(0)
                     if obs is not None:
                         # report the last batch while this one runs
                         obs.pipeline = True
+                        obs.waited_ms = round(engine_wait_s * 1000)
                         if pipe_pool is None:
                             pipe_pool = ThreadPoolExecutor(1, "sekuscan-pipe")
                         inflight = pipe_pool.submit(_call_with_retry,
@@ -1645,7 +1649,10 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                         log.error(stop_reason)
                         break
                     obs.pipeline = pipeline
+                    obs.waited_ms = round(engine_wait_s * 1000)
+                    asked_at = time.monotonic()
                     got = _pipe_split(_call_with_retry(client.step, obs))
+                    engine_wait_s += time.monotonic() - asked_at
                     obs = None
                     if not got:
                         stop_reason = "engine held with nothing outstanding"
@@ -2411,6 +2418,8 @@ def _run_probe_batch(session: BrowserSession, directives: list[Any],
             log.info("directive %s failed: %s", directive.kind,
                      outcome.action_result.error)
     first = batch_items[0]
+    if batch_items:
+        batch_items[0].action_result.held_ms = pacing.take_held_ms()
     return Observation(
         seq=seq, phase_hint=progress.phase, state=None,
         probe=first.probe, action_result=first.action_result,

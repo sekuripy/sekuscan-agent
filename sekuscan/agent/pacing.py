@@ -29,6 +29,7 @@ from __future__ import annotations
 import collections
 import threading
 import time
+from typing import Optional
 
 _lock = threading.Lock()
 _max_rps: float = 0.0
@@ -45,6 +46,9 @@ _learned_at: dict[str, float] = {}
 #: The learned ceilings that came from silence (no answer at all), not from a
 #: refusal. Silence is evidence only while it lasts - see `answered`.
 _silent: set[str] = set()
+#: See `note_held`.
+_held_s = 0.0
+_held_parallel_s = 0.0
 #: Past this a ceiling learned from silence no longer binds and is dropped.
 _RECOVERED_RPS = 64.0
 #: A learned ceiling never drops below this. Without it five refusals halved
@@ -125,6 +129,26 @@ def learn(url: str, window_s: float, silent: bool = False) -> None:
         sent = sum(1 for t in _recent.get(key, ()) if now - t <= window)
         _learned[key] = max(MIN_LEARNED_RPS, max(1, sent - 1) / window / 2.0)
         _learned_at[key] = now
+
+
+def note_held(seconds: float, parallel: bool = False) -> None:
+    """Our own waiting, for the report: a scan slowed by its own pacing looks
+    exactly like one slowed by the target. `parallel` waits run beside each
+    other in a batch, so the step is held for the longest of them."""
+    global _held_s, _held_parallel_s
+    with _lock:
+        if parallel:
+            _held_parallel_s = max(_held_parallel_s, seconds)
+        else:
+            _held_s += seconds
+
+
+def take_held_ms() -> Optional[int]:
+    """Milliseconds held since the last call; None when nothing was."""
+    global _held_s, _held_parallel_s
+    with _lock:
+        total, _held_s, _held_parallel_s = _held_s + _held_parallel_s, 0.0, 0.0
+    return round(total * 1000) or None
 
 
 def answered(url: str) -> None:

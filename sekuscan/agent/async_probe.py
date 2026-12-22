@@ -62,6 +62,69 @@ _SHUTDOWN_TIMEOUT_S = 10.0
 _host_of = pacing.host_key
 
 
+#: How long one batch member may stay silent, once most of the others have
+#: answered, before the same read is asked again beside it.
+REPEAT_AFTER_S = 2.0
+
+
+class _Batch:
+    """What the members of one batch know about each other.
+
+    A request the network or the server drops costs the whole batch the 12 s
+    timeout, and the engine then asks again anyway. While most of the batch
+    has answered, the host is alive, so ONE silent read is asked a second time
+    and the first answer wins. The first request keeps its full timeout: a
+    page that is only slow is still waited for, and its time is its own.
+    """
+
+    def __init__(self, size: int):
+        self.size = size
+        self.answered = 0
+        self.slowest_s = 0.0
+        self.repeated = False
+
+    def answer(self, seconds: float) -> None:
+        self.answered += 1
+        self.slowest_s = max(self.slowest_s, seconds)
+
+    async def fetch(self, context: Any, url: str, kwargs: dict[str, Any],
+                    may_repeat: bool) -> tuple[Any, float]:
+        """The response, and how long the request that got it took."""
+        started = time.monotonic()
+        first = asyncio.ensure_future(context.fetch(url, **kwargs))
+        racing = {first: started}
+        try:
+            if may_repeat and self.size > 1:
+                await asyncio.wait({first}, timeout=REPEAT_AFTER_S)
+                # Siblings that are slow themselves: the page may be too.
+                patience = 3 * self.slowest_s - (time.monotonic() - started)
+                if not first.done() and patience > 0:
+                    await asyncio.wait({first}, timeout=patience)
+                if (not first.done() and not self.repeated
+                        and self.answered * 2 >= self.size):
+                    self.repeated = True
+                    wait = pacing.claim(_host_of(url), url)
+                    if wait:
+                        await asyncio.wait({first}, timeout=wait)
+                    if not first.done():
+                        log.info("no answer from %s, asking once more", url[:200])
+                        racing[asyncio.ensure_future(
+                            context.fetch(url, **kwargs))] = time.monotonic()
+            while True:
+                done, waiting = await asyncio.wait(
+                    racing, return_when=asyncio.FIRST_COMPLETED)
+                won = next((t for t in done if t.exception() is None), None)
+                if won is not None:
+                    return won.result(), time.monotonic() - racing[won]
+                if not waiting:
+                    return first.result(), 0.0      # raises the first failure
+                racing = {t: racing[t] for t in waiting}
+        finally:
+            for task in (first, *racing):
+                if not task.done():
+                    task.cancel()
+
+
 class AsyncProbeWorker:
     """One dedicated thread + event loop + async Playwright driver, for the
     lifetime of one agent run. `start()`/`stop()` mirror
@@ -213,9 +276,16 @@ class AsyncProbeWorker:
         primary = (await fresh(True)
                    if any(not spec.get("anonymous") for spec in specs) else None)
 
+        batch = _Batch(len(specs))
+
         async def run(spec: dict[str, Any]) -> dict[str, Any]:
             context = await fresh(False) if spec.get("anonymous") else primary
-            return await self._one(context, spec, scope_check, credential_check)
+            began = time.monotonic()
+            result = await self._one(context, spec, scope_check,
+                                     credential_check, batch)
+            if result.get("ok"):
+                batch.answer(time.monotonic() - began)
+            return result
 
         try:
             results = await asyncio.gather(*(run(spec) for spec in specs),
@@ -237,10 +307,11 @@ class AsyncProbeWorker:
     async def _one(self, context: Any, spec: dict[str, Any],
                    scope_check: Callable[[str], tuple[bool, str]],
                    credential_check: Optional[Callable[[str], bool]] = None,
-                   ) -> dict[str, Any]:
+                   batch: Optional[_Batch] = None) -> dict[str, Any]:
         """One directive's fetch, following redirects one hop at a time -
         the async mirror of `execute.py::_probe_http`'s own loop, kept as
         close to its structure as the sync/async split allows."""
+        batch = batch or _Batch(1)      # alone: nothing to compare with
         elapsed_s = 0.0
         started = time.monotonic()
         url = spec["url"]
@@ -282,13 +353,15 @@ class AsyncProbeWorker:
                 for attempt in range(len(transient.RETRY_DELAYS_S) + 1):
                     wait = pacing.claim(_host_of(url), url)
                     if wait:
+                        pacing.note_held(wait, parallel=True)
                         await asyncio.sleep(wait)
                     # Time the application's fetch only - not queueing behind
                     # batch siblings, pacing waits or retry backoff.
                     started = time.monotonic()
                     try:
-                        response = await context.fetch(url, **kwargs)
-                        elapsed_s += time.monotonic() - started
+                        response, took_s = await batch.fetch(
+                            context, url, kwargs, bool(spec.get("may_repeat")))
+                        elapsed_s += took_s
                         break
                     except Exception as exc:
                         delay = transient.retry_delay(exc, method, attempt)

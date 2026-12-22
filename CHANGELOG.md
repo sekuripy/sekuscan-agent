@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.28
+
+- The report says how long the agent waited for the engine, and how long the
+  agent's own request pacing held the scan back.
+- One lost answer no longer holds a batch of requests for 12 seconds. While
+  the others are answered, a silent read is asked once more after about 2
+  seconds. The first request keeps its full timeout, and a request that
+  changes data or measures time is never repeated this way.
+- A test that sends quotes in a URL unencoded now runs when the value also
+  holds a space. It used to fail before it was sent, and slowed the scan.
+
 ## 0.2.27
 
 - The agent needs about a third less memory on a large scan. The browser is told to free the
