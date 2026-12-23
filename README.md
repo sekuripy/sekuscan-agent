@@ -58,6 +58,15 @@ docker run --rm --user "$(id -u):$(id -g)" -e SEKUSCAN_API_KEY -v "$PWD/report:/
 ```
 
 `ghcr.io/sekuripy/sekuscan-agent:latest` always points to the newest release.
+Docker does not download it again once you have a copy, so update it before
+a scan:
+
+```
+docker pull ghcr.io/sekuripy/sekuscan-agent:latest
+```
+
+or add `--pull always` to `docker run`. Use `--version` instead of `run` to
+see which version you have.
 
 Inside Docker the browser runs without Chromium's own sandbox, and the
 container is the isolation. To have both, save
@@ -348,7 +357,9 @@ and exits with code 3.
 The current and previous minor versions are supported. Security fixes come
 out as patch releases of the current minor version. After a new minor version
 ships, the previous one gets security fixes for 90 more days. To upgrade,
-install the newer release. See the [changelog](CHANGELOG.md).
+install the newer release. With Docker, use the new version number in the
+command, or run `docker pull` again if you use `:latest`. See the
+[changelog](CHANGELOG.md).
 
 ## Licence
 
