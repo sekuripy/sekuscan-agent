@@ -33,7 +33,7 @@ PROTOCOL_VERSION = "0.1"
 #:
 #: `bin/sekuscan-agent-export` reads this line to stamp the published wheel,
 #: so keep it a plain string literal on one line.
-VERSION = "0.2.28"
+VERSION = "0.2.29"
 
 #: The report sections the agent reads after saving the report. The engine
 #: stores them apart and serves them on `report.json?sections=`, so the agent

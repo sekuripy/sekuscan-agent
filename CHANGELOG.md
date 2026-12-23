@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.29
+
+- A form submission that the page itself cancelled no longer counts as a
+  target that stopped answering. On a single-page application enough of them
+  could end the scan early.
+
 ## 0.2.28
 
 - The report says how long the agent waited for the engine, and how long the

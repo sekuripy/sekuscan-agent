@@ -819,12 +819,6 @@ class EndpointBreaker:
         """
         if probe_ok is None:
             return
-        if not probe_ok and directive.kind in ("fill_submit", "upload_file"):
-            # A browser submission reports whatever request the page made,
-            # often to another path and often aborted by the page itself. In
-            # a single-page application every form lives on `/`: five of
-            # those retired the whole application, XSS proofs included.
-            return
         key = self.key(directive)
         if key is None:
             return
@@ -1899,10 +1893,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 # did not answer". `_unresponsive_share` reads it, and so
                 # does anyone reading a trace to find out why a run went
                 # quiet.
-                "probe_ok": (bool(probe.ok) if probe is not None else None),
+                "probe_ok": _transport_verdict(directive, probe),
             })
-            breaker.record(directive,
-                           bool(probe.ok) if probe is not None else None)
+            breaker.record(directive, _transport_verdict(directive, probe))
             if not outcome.action_result.ok:
                 log.info("directive %s failed: %s", directive.kind,
                          outcome.action_result.error)
@@ -2337,6 +2330,21 @@ def _unresponsive_share(trace: list[dict],
     weighed = list(itertools.islice(
         (ok for ok in verdicts if ok is not None), window))
     return sum(1 for ok in weighed if not ok), len(weighed)
+
+
+def _transport_verdict(directive: Any, probe: Any) -> Optional[bool]:
+    """Did the target answer? `None` when this step cannot tell.
+
+    A failed browser submission cannot: it reports whatever request the page
+    made, often to another path and often aborted by the page itself. In a
+    single-page application every form lives on `/`. Five of those retired
+    the whole application, and forty ended a run on a healthy one as
+    "target stopped responding".
+    """
+    if probe is None or (not probe.ok
+                         and directive.kind in ("fill_submit", "upload_file")):
+        return None
+    return bool(probe.ok)
 
 
 def _run_probe_batch(session: BrowserSession, directives: list[Any],
