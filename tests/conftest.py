@@ -15,3 +15,11 @@ var to "1" via `patch.dict` inside the test, overriding this for that block).
 import os
 
 os.environ["SEKUSCAN_BROWSER_ISOLATION"] = "0"
+
+# The same fakes scan names like `http://t.test/` that no machine can reach,
+# which the check before a run would refuse. Its own tests call it directly:
+# test_the_agent_says_what_is_wrong_with_this_machine.py.
+from sekuscan.agent import doctor
+
+real_check_target = doctor.check_target
+doctor.check_target = lambda url, patience_s=0.0: None

@@ -41,6 +41,7 @@ SCRIPT = textwrap.dedent("""
             time.sleep(3600)          # a blocked engine request
         def close(self): pass
 
+    cli.doctor.check_target = lambda url: None     # t.test is nowhere
     with patch.object(cli, "BrowserSession", Browser), patch.object(cli, "EngineClient", Engine):
         cli.run_agent(engine="http://127.0.0.1", api_key="k", target="http://t.test/",
                       scope=["http://t.test/"], out=sys.argv[1], quiet=True, max_seconds=2)

@@ -4,15 +4,18 @@
 
 Checks what a scan depends on, without running one: the engine answers and
 speaks this agent's protocol, the licence key is accepted, and the browser
-starts and renders a page with JavaScript. Nothing is created on the
-engine and no quota is used.
+starts and renders a page with JavaScript. With `--target` also whether the
+application can be reached from here. It describes the machine too, so its
+output is all a support question needs. Nothing is created on the engine
+and no quota is used.
 """
 
 import http.server
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from ..protocol.models import AGENT_VERSION, PROTOCOL_VERSION
+from . import doctor
 
 PAGE = (b"<!doctype html><title>pending</title>"
         b"<script>document.title = 'sekuscan-selftest-' + (6 * 7)</script>")
@@ -57,15 +60,20 @@ def check_browser(browser_name: str, sandbox: str) -> str:
 
 
 def run(client: Any, engine: str, browser_name: str, sandbox: str,
-        say: Callable[[str], None] = print) -> int:
+        say: Callable[[str], None] = print, target: Optional[str] = None,
+        proxy: Optional[str] = None) -> int:
     failed = []
 
-    def step(name: str, fn: Callable[[], str]) -> None:
+    def step(name: str, fn: Callable[[], str],
+             explain: Callable[[Exception], str] = lambda exc: "") -> None:
         try:
             say("  %-8s %s" % (name, fn()))
         except Exception as exc:
             failed.append(name)
-            say("  %-8s FAILED: %s" % (name, str(exc).splitlines()[0][:300] if str(exc) else type(exc).__name__))
+            say("  %-8s FAILED: %s" % (name, str(exc).splitlines()[0][:400] if str(exc) else type(exc).__name__))
+            advice = explain(exc)
+            if advice:
+                say("           " + advice)
 
     def engine_ok() -> str:
         health = client.health()
@@ -74,17 +82,32 @@ def run(client: Any, engine: str, browser_name: str, sandbox: str,
             raise RuntimeError("engine speaks protocol %s, this agent %s: update the agent"
                                % (protocol, PROTOCOL_VERSION))
         version = health.get("engine_version") or health.get("gateway_version") or "?"
-        return "%s answers (version %s)" % (engine, version)
+        note = doctor.update_note(AGENT_VERSION, version)
+        return "%s answers (version %s)%s" % (engine, version, "\n           " + note if note else "")
 
     def key_ok() -> str:
         if not client.key_accepted():
             raise RuntimeError("the engine refused this licence key")
         return "accepted"
 
+    def host_ok() -> str:
+        notes = doctor.Host().notes()
+        return "\n           ".join([doctor.describe(), *notes])
+
+    def target_ok() -> str:
+        problem = doctor.check_target(target or "", patience_s=0.0)
+        if problem:
+            raise RuntimeError(" ".join(problem.split()))
+        return "%s accepts connections" % target
+
     say("sekuscan-agent %s (protocol %s) selftest" % (AGENT_VERSION, PROTOCOL_VERSION))
-    step("engine", engine_ok)
+    step("host", host_ok)
+    step("engine", engine_ok, lambda exc: doctor.explain_engine(exc, engine, proxy))
     if "engine" not in failed:
         step("key", key_ok)
-    step("browser", lambda: check_browser(browser_name, sandbox))
+    step("browser", lambda: check_browser(browser_name, sandbox),
+         lambda exc: doctor.explain_browser(str(exc)))
+    if target and not proxy:        # a proxy is another road than this process has
+        step("target", target_ok)
     say("result: %s" % ("ready to scan" if not failed else "NOT ready: " + ", ".join(failed)))
     return 0 if not failed else 1

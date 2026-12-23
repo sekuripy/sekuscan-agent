@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.30
+
+- The agent says what is wrong with its surroundings instead of showing a
+  raw error: a proxy that inspects TLS, a proxy that is down, a wrong clock, a
+  Wi-Fi login page, a missing browser, a read-only or full disk, too few
+  processes.
+- The target is checked before a run is created. A mistyped name, an
+  application that is not running, or https:// for a plain HTTP port ends at
+  once and uses no quota.
+- When the browser dies, usually because memory ran out, a new one continues
+  the scan and stays logged in. Before, the rest of the scan failed.
+- When several parallel requests get no answer, the agent waits once for all
+  of them, not once for each. A target that stopped answering used to hold the
+  scan for many minutes and could get the browser killed.
+- A failure on the agent's side that ends a scan early now exits with
+  code 3. It used to exit with 0.
+- The report has a `diagnosis`: what made the scan slow or incomplete. The
+  agent prints it at the end of the run.
+- `sekuscan-agent selftest` describes the machine, and `--target URL` also
+  checks that your application can be reached.
+
 ## 0.2.29
 
 - A form submission that the page itself cancelled no longer counts as a

@@ -29,6 +29,8 @@ import signal
 import time
 from typing import Any, Callable, Optional
 
+from .doctor import BrowserFailure
+
 # `spawn`, never `fork`: a forked child would inherit the parent's greenlet /
 # asyncio state, which is exactly the corrupted-sync-Playwright situation this
 # design exists to avoid. A spawned child is a clean interpreter.
@@ -38,6 +40,10 @@ _CTX = mp.get_context("spawn")
 #: past the cap and was killed. The caller synthesises a load-error observation
 #: from it, the same way the in-process SIGALRM path already does.
 WEDGED = "__wedged__"
+
+#: The browser died this often without one good step in between: it will not
+#: get better, and the target must not be blamed for it.
+MAX_LOSSES_IN_A_ROW = 5
 
 
 # --------------------------------------------------------------------------
@@ -99,6 +105,12 @@ def _browser_executor(init: dict[str, Any]) -> tuple[dict[str, Callable], dict]:
     session_kwargs["capture"] = CaptureRules(**(session_kwargs.get("capture") or {}))
     session = BrowserSession(**session_kwargs)
     session.start()
+    if init.get("cookies") and session.context is not None:
+        # This browser replaces one that died: stay logged in.
+        try:
+            session.context.add_cookies(init["cookies"])
+        except Exception:
+            pass
 
     guard = ScopeGuard(ScopeRules(**(init.get("scope") or {})),
                        operator_deny=init.get("operator_deny") or ())
@@ -138,6 +150,7 @@ def _browser_executor(init: dict[str, Any]) -> tuple[dict[str, Callable], dict]:
             "console": [c.model_dump() for c in console],
             "egress": session.drain_egress(),
             "safety_incidents": session.safety_incidents,
+            "browser_lost": session.lost(),
         }
 
     # Lazily built, reused across every batch this child ever serves - the
@@ -189,6 +202,8 @@ def _browser_executor(init: dict[str, Any]) -> tuple[dict[str, Callable], dict]:
             "artifacts": artifacts,
             "egress": session.drain_egress(),
             "safety_incidents": session.safety_incidents,
+            "cookies": session.last_cookies,
+            "browser_lost": session.lost(),
         }
 
     return {"directive": run, "batch": run_batch}, handshake
@@ -249,7 +264,9 @@ def _worker_main(conn: Any, init: dict[str, Any]) -> None:
             conn.send({"ok": result})
         except Exception as exc:
             try:
-                conn.send({"error": "%s: %s" % (type(exc).__name__, exc)})
+                conn.send({"error": "%s: %s" % (type(exc).__name__, exc),
+                           "browser_lost": any(sign in str(exc) for sign in (
+                               "has been closed", "Target crashed", "Page crashed"))})
             except Exception:
                 return
 
@@ -267,6 +284,10 @@ class BrowserWorkerHandle:
         #: How many times a wedge forced a respawn - surfaced so a run can stop
         #: pathological churn rather than respawn forever.
         self.respawns = 0
+        #: The browser inside the (healthy) child died; replaced before the
+        #: next request.
+        self.lost = False
+        self._losses = 0
         self.ready_info: dict[str, Any] = {}
 
     # -- lifecycle ---------------------------------------------------------
@@ -281,12 +302,16 @@ class BrowserWorkerHandle:
         # that never launches) must not hang the parent here either.
         if not parent_conn.poll(self.cap_s):
             self._kill()
-            raise RuntimeError("browser worker did not become ready in %ss"
-                               % self.cap_s)
-        info = parent_conn.recv()
+            raise BrowserFailure("browser worker did not become ready in %ss"
+                                 % self.cap_s)
+        try:
+            info = parent_conn.recv()
+        except EOFError:
+            info = {"fatal": "the browser process died while starting"}
         if not isinstance(info, dict) or not info.get("ready"):
             self._kill()
-            raise RuntimeError("browser worker start failed: %r" % (info,))
+            raise BrowserFailure("browser worker start failed: %s"
+                                 % (info.get("fatal") if isinstance(info, dict) else info))
         self.ready_info = info
         return info
 
@@ -308,7 +333,15 @@ class BrowserWorkerHandle:
     def _respawn(self) -> None:
         self._kill()
         self.respawns += 1
-        self.start()
+        self.lost = False
+        for wait in (1.0, 5.0, None):
+            try:
+                self.start()
+                return
+            except BrowserFailure:
+                if wait is None:
+                    raise
+                time.sleep(wait)        # memory may come back
 
     def close(self) -> None:
         if self._proc is not None and self._proc.is_alive() and self._conn:
@@ -325,7 +358,8 @@ class BrowserWorkerHandle:
         SIGKILLed and a fresh child spawned, ready for the next request).
         Shared by `run_directive` and `run_batch` - both are one send, one
         bounded `poll`, one recv; only the message shape differs."""
-        if self._conn is None or self._proc is None or not self._proc.is_alive():
+        if (self.lost or self._conn is None or self._proc is None
+                or not self._proc.is_alive()):
             self._respawn()
         try:
             self._conn.send(msg)
@@ -343,6 +377,7 @@ class BrowserWorkerHandle:
         except Exception:
             self._respawn()
             return WEDGED
+        self._note_loss(reply)
         if isinstance(reply, dict) and "ok" in reply:
             out = reply["ok"]
             # Tag each successful payload with this worker's generation so the
@@ -354,14 +389,33 @@ class BrowserWorkerHandle:
         # An executor error is a normal failed directive, not a wedge - report
         # it without killing the (healthy) child.
         return {"__error__": (reply or {}).get("error", "unknown worker error"),
+                "browser_lost": self.lost,
                 "_worker_respawns": self.respawns}
+
+    def _note_loss(self, reply: Any) -> None:
+        payload = reply.get("ok", reply) if isinstance(reply, dict) else {}
+        if not isinstance(payload, dict):
+            return
+        if payload.get("cookies"):
+            self.init["cookies"] = payload["cookies"]
+        self.lost = bool(payload.get("browser_lost"))
+        self._losses = self._losses + 1 if self.lost else 0
+        if self._losses >= MAX_LOSSES_IN_A_ROW:
+            raise BrowserFailure("the browser died %d times in a row" % self._losses)
 
     def run_directive(self, directive: dict[str, Any], seq: int = 0) -> Any:
         """Return the child's observation dict, or `WEDGED`. `seq` is the
         action sequence number the real executor needs for screenshot
         naming, same as `execute()`'s own `seq` argument."""
-        return self._round_trip(
-            {"cmd": "directive", "directive": directive, "seq": seq})
+        request = {"cmd": "directive", "directive": directive, "seq": seq}
+        out = self._round_trip(request)
+        if (self.lost and isinstance(out, dict)
+                and str(directive.get("effect") or "read") == "read"
+                and not ((out.get("outcome") or {}).get("action_result") or {}).get("ok")):
+            # It failed because the browser died, which says nothing about the
+            # target. Once more in a new one, unless it may have changed data.
+            out = self._round_trip(request)
+        return out
 
     def run_batch(self, directives: list[dict[str, Any]], seq: int = 0,
                   phase: str = "") -> Any:

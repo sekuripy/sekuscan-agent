@@ -431,6 +431,9 @@ class BrowserSession:
         self.safety_incidents = 0
         self._pw = None
         self.browser = None
+        self.page_crashed = False
+        #: As `cookies()` last read them: a restarted browser continues with these.
+        self.last_cookies: list[dict[str, Any]] = []
         self.context = None
         self.page = None
         self._anon_request: Any = None
@@ -714,6 +717,7 @@ class BrowserSession:
         self.context.set_default_timeout(self.timeout_ms)
         self.context.set_default_navigation_timeout(self.timeout_ms)
         self.page = self.context.new_page()
+        self.page.on("crash", self._note_crash)
         self._wire()
         # Every login below is otherwise the FIRST traffic this session ever
         # sends, so without this no pre-login cookie fingerprint of the host
@@ -2160,9 +2164,18 @@ class BrowserSession:
 
     def cookies(self) -> list[dict[str, Any]]:
         try:
-            return list(self.context.cookies())
+            self.last_cookies = list(self.context.cookies())
+            return self.last_cookies
         except Exception:
             return []
+
+    def _note_crash(self, *_args: Any) -> None:
+        self.page_crashed = True
+
+    def lost(self) -> bool:
+        """The browser, or the page it scans in, has died. Nothing works in
+        this session any more: a system short of memory kills them first."""
+        return self.page_crashed or not (self.browser and self.browser.is_connected())
 
 
 def _secondary_username_locator(form: Any, password: Any) -> Any:

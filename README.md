@@ -31,7 +31,7 @@ Linux and macOS:
 ```
 sudo apt install python3-venv libatomic1    # Ubuntu and Debian only
 python3 -m venv ~/sekuscan-agent
-~/sekuscan-agent/bin/pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.29/sekuscan_agent-0.2.29-py3-none-any.whl
+~/sekuscan-agent/bin/pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.30/sekuscan_agent-0.2.30-py3-none-any.whl
 ~/sekuscan-agent/bin/playwright install --with-deps chromium
 ```
 
@@ -39,7 +39,7 @@ Windows (PowerShell):
 
 ```
 py -m venv sekuscan-agent
-sekuscan-agent\Scripts\pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.29/sekuscan_agent-0.2.29-py3-none-any.whl
+sekuscan-agent\Scripts\pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.30/sekuscan_agent-0.2.30-py3-none-any.whl
 sekuscan-agent\Scripts\playwright install chromium
 ```
 
@@ -53,7 +53,7 @@ run a scan and write the report to `./report`:
 ```
 mkdir -p report
 docker run --rm --user "$(id -u):$(id -g)" -e SEKUSCAN_API_KEY -v "$PWD/report:/report" \
-  ghcr.io/sekuripy/sekuscan-agent:v0.2.29 run \
+  ghcr.io/sekuripy/sekuscan-agent:v0.2.30 run \
   --target https://app.example.com/ --verify-target-tls --out /report
 ```
 
@@ -87,8 +87,8 @@ Download them next to the wheel and run:
 
 ```
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify sekuscan_agent-0.2.29-py3-none-any.whl -R sekuripy/sekuscan-agent
-pip install -c requirements.lock sekuscan_agent-0.2.29-py3-none-any.whl
+gh attestation verify sekuscan_agent-0.2.30-py3-none-any.whl -R sekuripy/sekuscan-agent
+pip install -c requirements.lock sekuscan_agent-0.2.30-py3-none-any.whl
 ```
 
 `gh` is the [GitHub CLI](https://cli.github.com/).
@@ -124,7 +124,9 @@ sekuscan-agent selftest
 ```
 
 It checks that the engine answers, the licence key is accepted and the
-browser starts, and says what to fix if something fails.
+browser starts, and says what to fix if something fails. Add
+`--target https://app.example.com/` to also check that your application can be
+reached. If you contact support, please send us this output.
 
 The report is written to `./report`. To scan an application on the same
 machine (127.0.0.1), add `--allow-internal-targets`.
@@ -171,7 +173,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.29/sekuscan_agent-0.2.29-py3-none-any.whl
+          pip install https://github.com/sekuripy/sekuscan-agent/releases/download/v0.2.30/sekuscan_agent-0.2.30-py3-none-any.whl
           playwright install --with-deps chromium
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./start-the-app-under-test.sh &

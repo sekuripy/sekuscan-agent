@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import pathlib
+import shutil
 import re
 import signal
 import sys
@@ -54,7 +55,7 @@ from ..protocol.models import (
     StepResponse,
     effective_risk,
 )
-from . import ci
+from . import ci, doctor
 from . import relay as relaymod
 from .api import (READ_CEILING_S, EngineClient, EngineError, EngineTooNew, trust_context,
                    EngineUnreachable)
@@ -669,6 +670,14 @@ MAX_SECONDS_GRACE_S = 30
 #: signal is a RATE, not a streak.
 UNRESPONSIVE_WINDOW = 50
 
+#: ... and for how long it must stay that way: an application that is being
+#: restarted answers nothing either, and comes back.
+UNRESPONSIVE_HOLD_S = 60.0
+
+
+#: A scan that cannot save even a small report is refused before it starts.
+MIN_FREE_BYTES = 20_000_000
+
 
 class _TraceLog:
     """`agent-trace.json`'s entries, written to disk as they happen.
@@ -687,11 +696,17 @@ class _TraceLog:
         self._fh = open(self.part, "w", encoding="utf-8")
         _restrict(self.part, 0o600)
         self.recent: collections.deque = collections.deque(maxlen=UNRESPONSIVE_WINDOW)
+        self.failed: Optional[OSError] = None
 
     def append(self, entry: dict) -> None:
         line = json.dumps(entry, separators=(",", ":"), default=str)
         with self._lock:
-            self._fh.write(line + "\n")
+            if self.failed is None:
+                try:
+                    self._fh.write(line + "\n")
+                except OSError as exc:      # a full disk must not end the scan
+                    self.failed = exc
+                    log.warning("agent-trace.json is not complete: %s", exc.strerror or exc)
             if entry.get("probe_ok") is not None:
                 self.recent.append(entry)
 
@@ -715,7 +730,8 @@ class _TraceLog:
 
     def close(self) -> None:
         with self._lock:
-            self._fh.close()
+            with contextlib.suppress(OSError):
+                self._fh.close()
             with contextlib.suppress(OSError):
                 os.remove(self.part)
 UNRESPONSIVE_SHARE = 0.8
@@ -898,33 +914,6 @@ def run_agent(*args: Any, **kwargs: Any) -> int:
             early.stop()
 
 
-def _host_resources() -> tuple[Optional[int], Optional[int]]:
-    """CPUs this process may use and the memory it has, in MiB.
-
-    A container's own memory limit wins over the machine's RAM when lower.
-    """
-    try:
-        cpus: Optional[int] = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        cpus = os.cpu_count()
-    mem: Optional[int] = None
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    mem = int(line.split()[1]) // 1024
-                    break
-    except (OSError, ValueError):
-        pass
-    try:
-        limit = pathlib.Path("/sys/fs/cgroup/memory.max").read_text().strip()
-        if limit.isdigit():
-            mem = min(mem or 1 << 62, int(limit) // (1024 * 1024))
-    except OSError:
-        pass
-    return cpus, mem
-
-
 def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
               profile: str = "default", out: str = "./runs/latest",
               risk: int = 1,
@@ -1002,7 +991,12 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         return 2
     run_started = time.monotonic()      # --max-seconds counts from here
     hard_s = _hard_margin_s()
-    os.makedirs(out, exist_ok=True)
+    host = doctor.Host()
+    blocked: Optional[OSError] = None
+    try:
+        os.makedirs(out, exist_ok=True)
+    except OSError as exc:
+        blocked = exc
     # The report/trace directory holds sensitive material (session values,
     # evidence), so it is chmod-ed explicitly: `mode=` on makedirs is umask-
     # filtered and a no-op for a directory that already exists.
@@ -1024,9 +1018,16 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     # that cannot be written is worth one second here, not the whole run.
     probe = os.path.join(out, ".sekuscan-write-test")
     try:
+        if blocked is not None:
+            raise blocked
         with open(probe, "w", encoding="utf-8") as handle:
             handle.write("")
         os.unlink(probe)
+        free = shutil.disk_usage(out).free
+        if free < MIN_FREE_BYTES:
+            print("error: no space for the report: %.1f MB free in %s. A small scan writes a few "
+                  "MB, a large one\n       about 1 GB." % (free / 1e6, out), file=sys.stderr)
+            return 2
     except OSError as exc:
         print("error: cannot write to the output directory %s (%s).\n"
               "       The report is written here when the scan finishes, so "
@@ -1134,10 +1135,26 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             health.get("engine_version"),
             health.get("protocol_version") and "(protocol %s)" % health["protocol_version"]) if v)
         _say(quiet, ("engine ok: " + version) if version else "engine ok")
+        outdated = doctor.update_note(AGENT_VERSION, health.get("engine_version")
+                                      or health.get("gateway_version"))
+        if outdated:
+            _say(quiet, "note      : " + outdated)
     except Exception as exc:
-        print(f"error: cannot reach engine at {engine}: {exc}", file=sys.stderr)
+        print(f"error: cannot reach engine at {engine}: {exc or type(exc).__name__}",
+              file=sys.stderr)
+        advice = doctor.explain_engine(exc, engine, proxy_server)
+        if advice:
+            print("       " + advice, file=sys.stderr)
         _close_client()
         return 2
+    # Before the run is created, so a typo costs no quota. A proxy is a
+    # different road to the target than this process has.
+    if not proxy_server:
+        problem = doctor.check_target(target)
+        if problem:
+            print("error: " + problem, file=sys.stderr)
+            _close_client()
+            return 2
     if mailbox:
         from .mailbox import MailRelay
         client.mail_relay = MailRelay(mailbox, mailbox_address)
@@ -1185,7 +1202,6 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                   mfa_code=(SECRET_MFA_CODE if auth.mfa_code
                                             else None))
 
-    host_cpus, host_memory_mb = _host_resources()
     try:
         run = client.create_run(RunCreateRequest(
             target=target, scope=scope or [default_scope(target)],
@@ -1222,7 +1238,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             agent_version=AGENT_VERSION,
             capabilities=AgentCapabilities(
                 headless=not headful, browser=browser,
-                cpus=host_cpus, memory_mb=host_memory_mb,
+                cpus=host.whole_cpus, memory_mb=host.memory,
                 secondary_session=bool(secondary.cookies or secondary.headers
                                        or secondary.bearer or secondary.has_form_login
                                        or secondary.has_form_fields_login)),
@@ -1288,6 +1304,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     # Set when the engine answered with a protocol this agent cannot read:
     # the run still completes and reports, then exits 3, never 0.
     too_new = False
+    # Something on this side ended the run early: a report, but never exit 0.
+    broken = ""
     extra_headers = ci.parse_pairs(auth.headers, separator=":")
     if auth.bearer:
         extra_headers["Authorization"] = f"Bearer {auth.bearer}"
@@ -1571,6 +1589,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         # itself first, with its own final report. Counted from agent start.
         run_deadline = (run_started + max_seconds + MAX_SECONDS_GRACE_S
                         if max_seconds else None)
+        dead_since: Optional[float] = None
         while True:
             if run_deadline is not None and time.monotonic() >= run_deadline:
                 # worded like the engine's own, which its coverage
@@ -1611,8 +1630,12 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             # agent exited - but it ends the engagement with a NAMED reason
             # the report carries, instead of silence that scores like clean.
             dead, weighed = _unresponsive_share(trace.recent)
-            if (weighed >= UNRESPONSIVE_WINDOW
+            if not (weighed >= UNRESPONSIVE_WINDOW
                     and dead >= weighed * UNRESPONSIVE_SHARE):
+                dead_since = None
+            elif dead_since is None:
+                dead_since = time.monotonic()
+            elif time.monotonic() - dead_since >= UNRESPONSIVE_HOLD_S:
                 stop_reason = ("target stopped responding: %d of the last %d "
                                "probes got no response at all (timeout, reset "
                                "or refused connection); coverage incomplete"
@@ -1772,6 +1795,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 last_auth_state = progress.auth_state
                 _say(quiet, f"       session: {last_auth_state}")
 
+            browser_died = False
             breaker_key = breaker.tripped(directive)
             if breaker_key is not None:
                 # Not sent. The full-price alternative is one more timeout on
@@ -1787,6 +1811,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             elif isolated:
                 payload = handle.run_directive(
                     directive.model_dump(mode="json"), seq=steps)
+                browser_died = isinstance(payload, dict) and bool(payload.get("browser_lost"))
                 if payload is WEDGED:
                     log.warning(
                         "directive %s (%s) wedged the isolated browser after "
@@ -1878,6 +1903,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 network=network, console=console,
                 screenshots=[os.path.relpath(p, out) for p in outcome.screenshots],
             )
+            # A browser that died says nothing about the target.
+            verdict = None if browser_died else _transport_verdict(directive, probe)
             trace.append({
                 "step": steps, "directive": _safe_directive(directive),
                 "ok": outcome.action_result.ok,
@@ -1893,9 +1920,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 # did not answer". `_unresponsive_share` reads it, and so
                 # does anyone reading a trace to find out why a run went
                 # quiet.
-                "probe_ok": _transport_verdict(directive, probe),
+                "probe_ok": verdict,
             })
-            breaker.record(directive, _transport_verdict(directive, probe))
+            breaker.record(directive, verdict)
             if not outcome.action_result.ok:
                 log.info("directive %s failed: %s", directive.kind,
                          outcome.action_result.error)
@@ -1903,8 +1930,13 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         interrupted = True
         stop_reason = "agent-interrupted"
         log.warning("agent interrupted; finalizing a partial report")
+    except doctor.BrowserFailure as exc:
+        broken = "the browser failed: %s" % " ".join(str(exc).split())[:300]
+        broken += "\n       " + doctor.explain_browser(str(exc))
+        stop_reason = ("browser-failed: " + " ".join(str(exc).split()))[:200]
     except Exception as exc:
         stop_reason = f"agent-error: {type(exc).__name__}: {exc}"[:200]
+        broken = stop_reason
         log.exception("agent loop failed; finalizing a partial report")
     finally:
         # Wait for an in-flight pipelined step BEFORE stopping the watchdogs:
@@ -1915,9 +1947,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             if inflight is not None:
                 try:
                     inflight.result()
-                except Exception:                      # noqa: BLE001
-                    log.warning("pipelined step failed at shutdown",
-                                exc_info=True)
+                except Exception as exc:               # noqa: BLE001
+                    log.warning("pipelined step failed at shutdown: %s", exc,
+                                exc_info=not isinstance(exc, EngineError))
             if pipe_pool is not None:
                 pipe_pool.shutdown(wait=False)
         finally:
@@ -1957,11 +1989,19 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             except (AttributeError, ValueError):
                 pass
 
+    client.notes = host.notes(getattr(handle, "respawns", 0))
     try:
         done = _call_with_retry(client.complete, reason=stop_reason,
                                 artifacts=[os.path.relpath(a, out) for a in artifacts])
     except EngineError as exc:
-        print(f"error: completion failed: {exc}", file=sys.stderr)
+        print(f"error: completion failed: {exc}\n"
+              f"       The scan ended after {steps} steps and there is no report, because "
+              "the engine\n       cannot be reached any more. "
+              + doctor.explain_engine(exc, engine, proxy_server), file=sys.stderr)
+        _close_client()
+        return 3
+    if broken and not steps:
+        print("error: nothing was scanned: " + broken, file=sys.stderr)
         _close_client()
         return 3
 
@@ -2025,9 +2065,12 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     # `_iso_egress`. The safety-incident count travels the same way, via
     # `_incidents()`.
     egress = session.drain_egress() if not isolated else _iso_egress
-    trace.write({"run_id": done.run_id, "target": target, "profile": profile,
-                 "stop_reason": stop_reason, "steps": steps,
-                 "browser_sandbox": browser_sandboxed, "egress": egress})
+    try:
+        trace.write({"run_id": done.run_id, "target": target, "profile": profile,
+                     "stop_reason": stop_reason, "steps": steps,
+                     "browser_sandbox": browser_sandboxed, "egress": egress})
+    except OSError as exc:
+        log.warning("agent-trace.json could not be written: %s", exc.strerror or exc)
     trace.close()
 
     # SARIF as its own file, because that is the form consumers want:
@@ -2078,6 +2121,8 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
               f"({cov.get('termination', '?')})")
         for reason in (cov.get("reasons") or [])[:4]:
             print(f"            ! {reason}")
+    for number, line in enumerate(report.get("diagnosis") or []):
+        print(("diagnosis : " if not number else "            ") + line)
     ex = report.get("executive") or {}
     ec = ex.get("counts") or {}
     if ec:
@@ -2122,6 +2167,9 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             "coverage_complete", True):
         print("gate      : coverage incomplete and --require-complete was set")
         code = max(code, 4)
+    if broken:
+        print("error: the scan ended early: " + broken, file=sys.stderr)
+        code = max(code, ci.EXIT_ERROR)
     if too_new:
         print("gate      : the engine is newer than this agent; upgrade it")
         code = max(code, ci.EXIT_ERROR)
@@ -2701,6 +2749,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help="engine URL (default: %s)" % HOSTED_ENGINE)
     t.add_argument("--api-key", default=None, metavar="KEY",
                    help="licence key; prefer %s" % ci.ENV_API_KEY)
+    t.add_argument("--target", default=None, metavar="URL",
+                   help="also check that this application can be reached")
     t.add_argument("--browser", default="chromium", choices=["chromium", "firefox", "webkit"])
     t.add_argument("--browser-sandbox", choices=("auto", "on", "off"), default="auto")
     t.add_argument("--proxy-server", default=None, metavar="URL")
@@ -2740,7 +2790,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     args.engine, args.proxy_server, args.proxy_username, args.proxy_password,
                     args.proxy_auth_scheme, args.proxy_bypass, args.ca_cert,
                     owner=_relays)) as client:
-                return selftest.run(client, args.engine, args.browser, args.browser_sandbox)
+                return selftest.run(client, args.engine, args.browser, args.browser_sandbox,
+                                    target=args.target, proxy=args.proxy_server)
         finally:
             while _relays:
                 try:

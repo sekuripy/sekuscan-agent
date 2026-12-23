@@ -78,7 +78,8 @@ def _keepalive_options() -> list[tuple]:
 #: Answers that mean "the engine is briefly not there", not "the engine said
 #: no": a reverse proxy whose backend is restarting or unreachable. They are
 #: retried exactly like a dropped connection.
-TRANSIENT_STATUS = frozenset({502, 503, 504})
+TRANSIENT_STATUS = frozenset({502, 503, 504, 511})
+HEALTH_TIMEOUT_S = 20.0
 #: How often a `202 finishing` completion is asked again.
 COMPLETE_POLL_S = 2.0
 #: Absolute ceiling on polling `202 finishing`. Report build can take minutes
@@ -134,6 +135,14 @@ class EngineUnreachable(EngineError):
     """
 
 
+def _not_the_engine(resp: httpx.Response) -> str:
+    """Said about an answer the engine cannot have given: it speaks JSON only."""
+    start = " ".join(resp.text[:200].split())[:80]
+    return ("the answer (HTTP %d) is not from the SekuScan engine, it starts with: %r. A Wi-Fi login "
+            "page (captive portal) or a company proxy may be answering instead"
+            % (resp.status_code, start))
+
+
 class EngineClient:
     def __init__(self, base_url: str, api_key: str,
                  timeout: Any = _UNSET, proxy: Optional[str] = None,
@@ -166,6 +175,8 @@ class EngineClient:
         self.run_token: Optional[str] = None
         #: Set by the CLI when the operator names a mailbox (see agent/mailbox.py).
         self.mail_relay: Optional[Any] = None
+        #: About this machine, sent when the run completes (see agent/doctor.py).
+        self.notes: list[str] = []
         self._timeout = timeout
         # `proxy=None` leaves httpx reading HTTPS_PROXY/NO_PROXY itself.
         self._proxy = proxy
@@ -224,7 +235,12 @@ class EngineClient:
             raise EngineUnreachable(f"engine unreachable: {resp.status_code} {path}")
         if resp.status_code >= 400:
             raise EngineError(f"{resp.status_code} {path}: {resp.text[:400]}")
-        return resp.status_code, resp.json()
+        try:
+            return resp.status_code, resp.json()
+        except ValueError as exc:
+            # Mid-scan this passes like an outage: the user signs in to the
+            # Wi-Fi again, or the proxy comes back.
+            raise EngineUnreachable("engine unreachable: " + _not_the_engine(resp)) from exc
 
     def _run_headers(self) -> dict[str, str]:
         if not self.run_token:
@@ -234,9 +250,18 @@ class EngineClient:
     # -- api ---------------------------------------------------------------
 
     def health(self) -> dict[str, Any]:
-        resp = self._fresh().get(f"{self.base_url}/health")
-        resp.raise_for_status()
-        return resp.json()
+        # The first word with the engine: a silent firewall must show here in
+        # seconds, not after the ten minutes a scan step may take.
+        resp = self._fresh().get(f"{self.base_url}/health", timeout=HEALTH_TIMEOUT_S)
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise EngineError(_not_the_engine(resp)) from exc
+        if not isinstance(data, dict):
+            raise EngineError(_not_the_engine(resp))
+        return data
 
     def key_accepted(self) -> bool:
         """Does the engine accept this licence key? Lists the key's own runs,
@@ -275,7 +300,7 @@ class EngineClient:
         # 202 while it runs. An engine that predates the header answers 200
         # with the result, exactly as before.
         body = CompleteRequest(reason=reason,
-                               artifacts=artifacts or []).model_dump()
+                               artifacts=artifacts or [], notes=self.notes).model_dump()
         headers = {**self._run_headers(), "X-Complete-Async": "1"}
         started = time.monotonic()
         while True:

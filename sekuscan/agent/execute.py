@@ -2534,11 +2534,13 @@ def _build_probe_spec(session: BrowserSession, directive: Directive
 
 def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
                                raw: dict[str, Any],
-                               capture: CaptureRules) -> Outcome:
+                               capture: CaptureRules,
+                               pauses: Optional[list[float]] = None) -> Outcome:
     """The response-processing half of `_probe_http`, applied to one
     `agent/async_probe.py` result dict. Mirrors that function's own body -
     same redaction, same body-size guard, same rate-limit pause, same
-    `ProbeResponse` shape.
+    `ProbeResponse` shape. With `pauses`, the pause after no answer is left
+    there for the caller to take once for the whole batch.
     """
     if not raw.get("ok"):
         probe = ProbeResponse(url=raw.get("url") or spec["url"], ok=False,
@@ -2546,7 +2548,12 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
                               elapsed_ms=raw.get("elapsed_ms") or 0)
         # A batch is where a strangled host shows up first, eight dead
         # probes at a time - so this is the call site that matters most.
-        _pause_after_no_answer(raw.get("url") or spec["url"])
+        if pauses is None:
+            _pause_after_no_answer(raw.get("url") or spec["url"])
+        else:
+            url = raw.get("url") or spec["url"]
+            pauses.append(_rate_limit_pause(_host_of(url), None, {}, url=url,
+                                            unanswered=True))
         action_elapsed = int(raw.get("elapsed_ms") or 0)
         return Outcome(
             action_result=ActionResult(ok=True, detail={"probe": "failed"},
@@ -2713,6 +2720,10 @@ def execute_batch(session: BrowserSession, directives: list[Directive],
             raw_results = []
             timed_out = True
         by_directive_id = {r["directive_id"]: r for r in raw_results}
+        # They failed side by side, so they are waited for once. One sleep per
+        # probe put 150 s after a batch of 15 on a dead target, and the parent
+        # killed the browser as wedged at 130 s.
+        pauses: list[float] = []
         for spec, position in zip(specs, spec_positions):
             raw = by_directive_id.get(spec["directive_id"])
             # Use the guarded copy here too: the batch spec was built from
@@ -2731,7 +2742,7 @@ def execute_batch(session: BrowserSession, directives: list[Directive],
                     capture_state=False)
             else:
                 outcomes[position] = _outcome_from_async_result(
-                    directive, spec, raw, capture)
+                    directive, spec, raw, capture, pauses)
                 probe = outcomes[position].probe
                 redirected = (str(raw.get("url") or "") != str(spec.get("url") or "")
                               or str(raw.get("final_method") or spec["method"])
@@ -2744,6 +2755,9 @@ def execute_batch(session: BrowserSession, directives: list[Directive],
                     # of the final hop, so leave the 429 as the answer.
                     outcomes[position] = _probe_http(
                         session, directive, capture, guard, retried=True)
+        if pauses:
+            pacing.note_held(max(pauses))
+            time.sleep(max(pauses))
 
     finalized: list[Outcome] = []
     for directive, outcome in zip(directives, outcomes):
