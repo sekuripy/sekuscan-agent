@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.31
+
+- A `--ca-cert` file that is missing, unreadable or not a certificate now
+  ends with a message that says which. It used to end with a stack trace.
+- A browser tab that the system killed during a page load, usually because
+  memory ran out, could hold the scan for 130 seconds. The scan now continues
+  at once.
+- Tabs that the target opens are closed again, except the two newest. Six
+  tabs whose server never answered could block every later page load.
+
 ## 0.2.30
 
 - The agent says what is wrong with its surroundings instead of showing a

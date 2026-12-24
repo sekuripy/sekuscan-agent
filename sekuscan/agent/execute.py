@@ -556,12 +556,14 @@ def execute(session: BrowserSession, directive: Directive, guard: ScopeGuard,
             session.stop_loading()
         outcome = Outcome(
             action_result=ActionResult(ok=False,
-                                       error=f"{type(exc).__name__}: {exc}"[:400]),
+                                       error=f"{type(exc).__name__}: {exc}"[:400],
+                                       detail={"url": directive.url}),
             load_error=f"{type(exc).__name__}: {exc}"[:200],
             capture_state=(kind != "probe_http"))
 
     if kind in _NAVIGATING_KINDS:
         _contain_offscope_navigation(session, guard, outcome, kind)
+        session.close_extra_tabs()
 
     outcome.action_result.directive_id = directive.id
     outcome.action_result.kind = kind

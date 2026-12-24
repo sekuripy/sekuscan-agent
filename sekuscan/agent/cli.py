@@ -27,6 +27,7 @@ import pathlib
 import shutil
 import re
 import signal
+import ssl
 import sys
 import threading
 import time
@@ -457,6 +458,23 @@ def _bypassed(host: str, bypass: Optional[str]) -> bool:
 
 
 _LAST_DETACHED_ENGINE_RELAY: Any = None
+
+
+def _ca_cert_problem(ca_cert: Optional[str]) -> str:
+    """Why this `--ca-cert` file cannot be used, or ""."""
+    try:
+        trust_context(ca_cert)
+    except FileNotFoundError:
+        return (f"--ca-cert {ca_cert}: no such file. In Docker the agent sees only what is "
+                "mounted: add -v /path/to/ca.pem:/ca.pem:ro and use --ca-cert /ca.pem")
+    except PermissionError:
+        return (f"--ca-cert {ca_cert}: the agent (user id {os.getuid() if hasattr(os, 'getuid') else '?'}) "
+                "may not read it. A CA certificate is public: chmod 644 the file")
+    except ssl.SSLError:        # an OSError too, so it goes first
+        return f"--ca-cert {ca_cert}: not a PEM certificate (it must contain BEGIN CERTIFICATE)"
+    except OSError as exc:
+        return f"--ca-cert {ca_cert}: {exc.strerror or exc}"
+    return ""
 
 
 def _engine_link(engine: str, proxy_server: Optional[str],
@@ -2777,6 +2795,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not api_key:
         print(f"error: --api-key is required (or set {ci.ENV_API_KEY})",
               file=sys.stderr)
+        return ci.EXIT_USAGE
+    problem = _ca_cert_problem(args.ca_cert) if getattr(args, "ca_cert", None) else ""
+    if problem:
+        print("error: " + problem, file=sys.stderr)
         return ci.EXIT_USAGE
     if args.command == "selftest":
         from . import selftest

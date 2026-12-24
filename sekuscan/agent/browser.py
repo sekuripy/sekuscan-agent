@@ -174,6 +174,8 @@ DEFAULT_USER_AGENT = (
 #: timeout in Playwright's API and this runs after the progress watchdog has
 #: been stopped, so nothing else bounds it.
 RELEASE_TIMEOUT_S = 20.0
+#: Tabs the target may keep open beside the one the scan works in.
+EXTRA_TABS_KEPT = 2
 
 
 class _ReleaseTimeout(BaseException):
@@ -431,6 +433,9 @@ class BrowserSession:
         self.safety_incidents = 0
         self._pw = None
         self.browser = None
+        self._tabs_cdp: Any = None
+        self._own_tab: dict[str, Any] = {}
+        self._extra_tabs: list[str] = []
         self.page_crashed = False
         #: As `cookies()` last read them: a restarted browser continues with these.
         self.last_cookies: list[dict[str, Any]] = []
@@ -768,6 +773,12 @@ class BrowserSession:
                 self.login_secondary(self.secondary_login_url or self.cookie_url or "")
         return self
 
+    def _detach(self, cdp: Any) -> None:
+        """`detach()` on a crashed page never returns: the worker sat in it
+        until the 130 s watchdog, which then blamed the URL."""
+        if not self.page_crashed:
+            cdp.detach()
+
     def stop_loading(self) -> None:
         """Abandon a navigation the server is still holding open.
 
@@ -778,14 +789,51 @@ class BrowserSession:
         open instead of answering (a tarpit, or a rate limiter that stalls)
         causes this.
         """
+        if self.page_crashed:
+            return          # nothing is loading there
         try:
             cdp = self.context.new_cdp_session(self.page)
             try:
                 cdp.send("Page.stopLoading")
             finally:
-                cdp.detach()
+                self._detach(cdp)
         except Exception as exc:
             log.debug("stop_loading unavailable (%s)", type(exc).__name__)
+
+    def close_extra_tabs(self) -> None:
+        """Keep only the newest tabs the target opened beside ours.
+
+        Nothing reads those tabs (their requests are recorded as they load),
+        and nothing closed them: each kept its memory for the whole scan, and
+        one whose server never answers also keeps one of the six connections
+        Chromium allows per host. Six clicks on links to a rate-limited
+        download, and every later page load timed out. Playwright does not report
+        a tab before its first answer, so Chromium is asked.
+        """
+        if self.page_crashed or self.browser is None:
+            return
+        try:
+            if self._tabs_cdp is None:
+                own = self.context.new_cdp_session(self.page)
+                try:
+                    self._own_tab = own.send("Target.getTargetInfo")["targetInfo"]
+                finally:
+                    self._detach(own)
+                self._tabs_cdp = self.browser.new_browser_cdp_session()
+            open_now = [
+                info["targetId"]
+                for info in self._tabs_cdp.send("Target.getTargets")["targetInfos"]
+                if info.get("type") == "page"
+                and info["targetId"] != self._own_tab["targetId"]
+                and info.get("browserContextId") == self._own_tab.get("browserContextId")]
+            # oldest first: what was already open last time, then the new ones
+            self._extra_tabs = ([t for t in self._extra_tabs if t in open_now]
+                                + [t for t in open_now if t not in self._extra_tabs])
+            while len(self._extra_tabs) > EXTRA_TABS_KEPT:
+                self._tabs_cdp.send("Target.closeTarget",
+                                    {"targetId": self._extra_tabs.pop(0)})
+        except Exception as exc:
+            log.debug("extra tabs not closed (%s)", type(exc).__name__)
 
     @contextlib.contextmanager
     def csp_bypassed(self):
@@ -809,7 +857,7 @@ class BrowserSession:
             try:
                 cdp.send("Page.setBypassCSP", {"enabled": False})
             finally:
-                cdp.detach()
+                self._detach(cdp)
 
     def _observe_pre_login(self, urls: list[Optional[str]]) -> None:
         """Anonymously visit each configured login endpoint, once, before any
