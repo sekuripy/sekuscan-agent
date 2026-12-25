@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.33
+
+- A request that a page sends and that is not answered before the next step
+  is now known to the scan. A slow login or search address could be missed
+  before.
+
 ## 0.2.32
 
 - A form that submits itself as soon as a value is chosen no longer costs 45 seconds.

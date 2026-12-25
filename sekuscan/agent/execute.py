@@ -31,7 +31,7 @@ from ..protocol import grpcweb
 from . import relay as relaymod
 from . import settle
 from .bodies import decode_body, is_streaming_body
-from .browser import BrowserSession, dispose_responses
+from .browser import NO_ANSWER_YET, BrowserSession, dispose_responses
 from .redaction import (SECRET_REDACTED, redact_cookie_header,
                         redact_headers, redact_secret_fields, redact_text,
                         register_secret_field)
@@ -1064,6 +1064,8 @@ def _fill_submit_after_method(session: BrowserSession, directive: Directive,
     # and session observers run, without charging every form attempt the
     # network-idle timeout.
     _settle_after_interaction(page, submit_token, extra_ms=400)
+    # As after a click: what the script asked for may still be on its way.
+    settle.drain_click_requests(page)
     return Outcome(action_result=ActionResult(
         ok=True, detail={"selector": directive.selector or "form",
                          "filled": list(filled),
@@ -3357,6 +3359,8 @@ def probe_from_network(directive: Directive, events: list[Any],
         method = str(getattr(event, "method", "") or "").upper()
         if method in {"HEAD", "OPTIONS"}:
             continue
+        if getattr(event, "failure", None) == NO_ANSWER_YET:
+            continue        # slow is not down, and it proves nothing yet
         url = str(getattr(event, "url", "") or "")
         parsed = urlparse(url)
         if not url or (target.netloc and parsed.netloc != target.netloc):

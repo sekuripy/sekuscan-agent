@@ -275,6 +275,10 @@ def launch_browser(launcher: Any, browser_name: str, mode: str,
     return launcher.launch(**launch_kwargs), False
 
 
+#: `NetworkEvent.failure` of a request still waiting when its step ended.
+NO_ANSWER_YET = "no answer before the next step"
+
+
 class BrowserSession:
     def __init__(self, headless: bool = True, timeout_ms: int = 15000,
                  capture: Optional[CaptureRules] = None,
@@ -447,6 +451,8 @@ class BrowserSession:
         self.secondary_login_error: Optional[str] = None
         self._responses: list[tuple[Any, float]] = []
         self._failures: list[dict[str, Any]] = []
+        # The page's own fetch/XHR requests since the last drain.
+        self._asked: list[Any] = []
         # Login requests made through Playwright's API client do not pass
         # through the page response event handler. Keep a redacted response
         # event so the engine can verify an explicit agent-side login without
@@ -1639,6 +1645,9 @@ class BrowserSession:
                 allow_subdomains=self.allow_subdomains,
                 max_depth=self.max_depth)
             if decision.allowed:
+                if request.resource_type in ("fetch", "xhr") \
+                        and len(self._asked) < self.capture.max_network_events:
+                    self._asked.append(request)
                 # Being IN SCAN SCOPE is not being AUTHORIZED FOR THIS
                 # CREDENTIAL - a scope covering several origins does not mean
                 # one origin's bearer belongs on all of them.
@@ -1888,6 +1897,7 @@ class BrowserSession:
         events.extend(login_events)
         responses, self._responses = self._responses, []
         failures, self._failures = self._failures, []
+        asked, self._asked = getattr(self, "_asked", []), []
 
         for response, _ts in responses:
             try:
@@ -2029,6 +2039,27 @@ class BrowserSession:
                 ))
             except Exception:  # never let capture break the run
                 log.debug("response capture failed", exc_info=True)
+
+        # A request is a fact about the application the moment it is SENT. A
+        # login that took a second was dropped here: the next step left the
+        # page before the answer came, so the endpoint and its fields were
+        # never known and never tested.
+        answered = [_safe(lambda: response.request, None) for response, _ts in responses]
+        for request in asked:
+            if any(request is one for one in answered):
+                continue
+            try:
+                sample, size, cut, encoding = _request_body_details(
+                    request, self.capture.body_sample_bytes)
+                events.append(NetworkEvent(
+                    method=request.method, url=request.url,
+                    resource_type=request.resource_type, failure=NO_ANSWER_YET,
+                    request_headers=redact_headers(
+                        _pick_request_headers(_safe(lambda: request.headers, {}) or {})),
+                    request_body_sample=sample, request_body_length=size,
+                    request_body_truncated=cut, request_body_encoding=encoding))
+            except Exception:  # never let capture break the run
+                log.debug("request capture failed", exc_info=True)
 
         for failure in failures:
             events.append(NetworkEvent(
