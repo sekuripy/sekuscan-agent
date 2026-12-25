@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.32
+
+- A form that submits itself as soon as a value is chosen no longer costs 45 seconds.
+
 ## 0.2.31
 
 - A `--ca-cert` file that is missing, unreadable or not a certificate now

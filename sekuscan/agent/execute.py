@@ -959,6 +959,8 @@ def _fill_submit_after_method(session: BrowserSession, directive: Directive,
 
     filled: dict[str, str] = {}
     for name, value in (directive.values or {}).items():
+        if filled and _gone(form):
+            break
         if is_preserve(value):
             # the browser already holds the right value - an anti-CSRF token
             # the engine was never shown. Typing anything here breaks the
@@ -976,6 +978,25 @@ def _fill_submit_after_method(session: BrowserSession, directive: Directive,
             # dict ends up in the agent trace
             filled[name] = ("<secret:%s>" % secret_name(value)
                             if secret_name(value) else real[:60])
+
+    # A drop-down that submits its form as soon as a value is chosen has
+    # already sent the request and replaced the page. Everything below would
+    # wait for a form that is not coming back: 45 s a form, 10 forms in a row
+    # on one front page.
+    if filled and _gone(form) and not (
+            directive.submit_selector
+            and page.locator(directive.submit_selector).count()):
+        _settle_after_interaction(page, None, extra_ms=400)
+        lost = bool(directive.extra_values)
+        return Outcome(action_result=ActionResult(
+            ok=not lost,
+            error=("form proof refused: the form submitted itself before the "
+                   "extra fields were added" if lost else None),
+            detail={"selector": directive.selector or "form",
+                    "filled": list(filled), "extra_filled": [],
+                    "submitted_via": "change-event", "url": page.url,
+                    "form_action": form_action,
+                    "form_method": override_method or original_form_method}))
 
     extra_filled: list[str] = []
     if directive.extra_values:
@@ -1396,7 +1417,7 @@ _FIELD_INFO_JS = """el => {
 
 
 def _field_info(field: Any) -> dict:
-    info = field.evaluate(_FIELD_INFO_JS)
+    info = field.evaluate(_FIELD_INFO_JS, timeout=FILL_FULL_MS)
     if not isinstance(info, dict):
         return {"tag": "", "type": "", "fillable": True}
     return info
@@ -1459,6 +1480,14 @@ def _secret_in_body_refused(session: Any, directive: Directive) -> Optional[str]
     return "a secret goes only into a request body to a credential origin"
 
 
+def _gone(form: Any) -> bool:
+    """The form is no longer in the page. Unknown reads as still there."""
+    try:
+        return form.count() == 0
+    except Exception:
+        return False
+
+
 def _fill_field(form: Any, name: str, value: str) -> bool:
     candidates = [f'[name="{name}"]', f'#{name}']
     for sel in candidates:
@@ -1478,7 +1507,8 @@ def _fill_field(form: Any, name: str, value: str) -> bool:
                 field.check(timeout=2000)
                 return True
             if itype in ("hidden",):
-                field.evaluate("(el, v) => { el.value = v; }", value)
+                field.evaluate("(el, v) => { el.value = v; }", value,
+                    timeout=FILL_FULL_MS)
                 return True
             if itype in ("file", "submit", "button", "image", "reset"):
                 return False
@@ -1490,7 +1520,8 @@ def _fill_field(form: Any, name: str, value: str) -> bool:
             return True
         except Exception:
             try:
-                form.locator(sel).first.evaluate("(el, v) => { el.value = v; }", value)
+                form.locator(sel).first.evaluate("(el, v) => { el.value = v; }", value,
+                    timeout=FILL_FULL_MS)
                 return True
             except Exception:
                 continue
@@ -1510,16 +1541,19 @@ def _fill_field(form: Any, name: str, value: str) -> bool:
         if itype in ("checkbox", "radio"):
             field.check(timeout=2000)
         elif itype == "hidden":
-            field.evaluate("(el, v) => { el.value = v; }", value)
+            field.evaluate("(el, v) => { el.value = v; }", value,
+                    timeout=FILL_FULL_MS)
         elif not info.get("fillable") and not _wait_until_fillable(field):
-            field.evaluate("(el, v) => { el.value = v; }", value)
+            field.evaluate("(el, v) => { el.value = v; }", value,
+                    timeout=FILL_FULL_MS)
         else:
             field.fill(value, timeout=FILL_FULL_MS)
         return True
     except Exception:
         try:
             form.get_by_placeholder(name, exact=True).first.evaluate(
-                "(el, v) => { el.value = v; }", value)
+                "(el, v) => { el.value = v; }", value,
+                    timeout=FILL_FULL_MS)
             return True
         except Exception:
             return False
@@ -1535,7 +1569,8 @@ def _submit_via_dom(form: Any) -> str:
     so pressing something inside it is the only thing that can work.
     """
     try:
-        tag = (form.evaluate("el => el.tagName.toLowerCase()") or "")
+        tag = (form.evaluate("el => el.tagName.toLowerCase()",
+                             timeout=FILL_FULL_MS) or "")
     except Exception:
         tag = ""
     if tag != "form":
@@ -1551,7 +1586,8 @@ def _submit_via_dom(form: Any) -> str:
         return "not-submitted"
     try:
         form.evaluate(
-            "f => { if (f.requestSubmit) { f.requestSubmit(); } else { f.submit(); } }")
+            "f => { if (f.requestSubmit) { f.requestSubmit(); } else { f.submit(); } }",
+            timeout=FILL_FULL_MS)
         return "dom-submit"
     except Exception:
         return "not-submitted"
