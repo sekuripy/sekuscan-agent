@@ -279,6 +279,36 @@ def launch_browser(launcher: Any, browser_name: str, mode: str,
 NO_ANSWER_YET = "no answer before the next step"
 
 
+#: What a login API calls "it did not work" in a 200 answer.
+_LOGIN_FLAGS = frozenset(("success", "ok", "valid", "isvalid", "authenticated", "isauthenticated",
+                          "loggedin", "isloggedin", "authorized"))
+_LOGIN_FAILED_WORDS = frozenset(("error", "fail", "failed", "failure", "unauthorized", "denied", "invalid"))
+_LOGIN_TOKEN_NAMES = ("accesstoken", "token", "jwt", "authtoken", "bearertoken", "bearer",
+                      "sessiontoken", "idtoken")
+_PASSWORD_INPUT_RE = re.compile(r"<input\b[^>]{0,500}\btype\s*=\s*[\"']?password", re.I)
+_SIGNED_IN_RE = re.compile(r"log[\s_-]?out|sign[\s_-]?out|welcome", re.I)
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _login_token(answer: Any, depth: int = 0) -> str:
+    """The access token in a login answer, `{"data": {"accessToken": ...}}` included."""
+    if not isinstance(answer, dict) or depth > 3:
+        return ""
+    names = {re.sub(r"[^a-z]", "", str(k).lower()): v for k, v in answer.items()}
+    for name in _LOGIN_TOKEN_NAMES:
+        value = names.get(name)
+        if isinstance(value, str) and re.fullmatch(r"[\w.~+/=|:-]{16,8192}", value):
+            return value
+    return next(filter(None, (_login_token(v, depth + 1) for v in answer.values())), "")
+
+
 class BrowserSession:
     def __init__(self, headless: bool = True, timeout_ms: int = 15000,
                  capture: Optional[CaptureRules] = None,
@@ -336,7 +366,7 @@ class BrowserSession:
         self.user_agent = user_agent
         self.browser_name = browser_name
         self.ignore_https_errors = ignore_https_errors
-        self.extra_headers = extra_headers or {}
+        self.extra_headers = dict(extra_headers or {})
         #: origin -> the token header its own page last sent there with
         #: success. See `execute._app_headers`.
         self._app_headers: dict[str, dict[str, str]] = {}
@@ -916,6 +946,50 @@ class BrowserSession:
             out[key] = text
         return out
 
+    def _login_refused(self, endpoint: str, response: Any) -> Optional[str]:
+        """Why the application's own answer says this login did not work.
+
+        A cookie alone proves nothing: most applications hand one out before
+        the login, and a rejected password then read as a signed-in scan.
+        """
+        try:
+            text = response.text() or ""
+            said = _json_object(text)
+            for key, value in said.items():
+                name = re.sub(r"[^a-z]", "", str(key).lower())
+                if (value is False and name in _LOGIN_FLAGS
+                        or name in ("status", "result") and str(value).lower() in _LOGIN_FAILED_WORDS):
+                    return 'the login was refused: it answered "%s": %s' % (key, json.dumps(value))
+            url, headers = endpoint, response.headers or {}
+            for _ in range(3):   # same origin only, and no credentials with it
+                location = headers.get("location")
+                if not location or settle.origin_of(urljoin(url, location)) != settle.origin_of(endpoint):
+                    break
+                url = urljoin(url, location)
+                page = self.context.request.get(url, timeout=self.timeout_ms, max_redirects=0)
+                text, headers = page.text() or "", page.headers or {}
+            if len(_PASSWORD_INPUT_RE.findall(text)) == 1 and not _SIGNED_IN_RE.search(text):
+                return "the login was refused: it answered with the sign-in form again (%s)" % (
+                    urlparse(url).path or "/")
+        except Exception:                              # noqa: BLE001
+            log.debug("login answer could not be read", exc_info=True)
+        return None
+
+    def _adopt_login_token(self, response: Any) -> bool:
+        """A login API that answers with a token and no cookie: the token is
+        the session, sent as `Authorization: Bearer` to the credential origins
+        like the operator's own `--bearer`."""
+        try:
+            token = _login_token(_json_object(response.text() or ""))
+        except Exception:                              # noqa: BLE001
+            return False
+        if not token or any(k.lower() == "authorization" for k in self.extra_headers):
+            return False
+        self.extra_headers["Authorization"] = "Bearer " + token
+        redaction.register_operator_headers(self.extra_headers)
+        log.info("login answered with a token; it is sent as the session")
+        return True
+
     def _record_login_response(self, url: str, response: Any,
                                content_type: str,
                                authenticated: bool = False) -> None:
@@ -1014,7 +1088,13 @@ class BrowserSession:
                    if name not in self.preset_cookies]
             changed = [name for name in got
                        if before.get(name) != cookies.get(name)]
-            if got and not changed:
+            refused = self._login_refused(endpoint, response)
+            if refused:
+                self.json_login_error = refused
+                return False
+            if not changed and self._adopt_login_token(response):
+                got = got or ["(token)"]
+            elif got and not changed:
                 self.login_evidence_weak = (
                     "login accepted on cookies that were already present with "
                     "the same value (%s); the login may not have authenticated"
@@ -1127,6 +1207,10 @@ class BrowserSession:
                 return False
             got = [c for c in self.context.cookies()
                    if c.get("name") not in self.preset_cookies]
+            refused = None if login_url else self._login_refused(endpoint, response)
+            if refused:
+                self.json_login_error = refused
+                return False
             if login_url:
                 # The primary endpoint may already have populated the jar;
                 # for a follow-up endpoint require a cookie value that was
@@ -1134,7 +1218,7 @@ class BrowserSession:
                 before = getattr(self, "_login_cookie_snapshot", {})
                 got = [c for c in got
                        if before.get(c.get("name")) != c.get("value")]
-            if not got:
+            if not got and (login_url or not self._adopt_login_token(response)):
                 self.json_login_error = (
                     "form-fields login returned %d and set no cookie"
                     % response.status)
@@ -1638,7 +1722,7 @@ class BrowserSession:
         """
         from ..protocol import scoping
 
-        headers = dict(self.extra_headers)
+        headers = self.extra_headers   # live: a login may add its token later
 
         def handler(route: Any, request: Any) -> None:
             url = request.url or ""

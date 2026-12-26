@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.35
+
+- `--login-body` and `--login-fields`: a login the application refuses is
+  reported as failed. If the application had set any cookie before the login,
+  a wrong password used to count as signed in.
+- A login API that answers with a token and no cookie works. The token is sent
+  as `Authorization: Bearer`, as with `--bearer`.
+
 ## 0.2.34
 
 - A scan that is stopped before it finishes (Ctrl-C, or the time limit of a CI
