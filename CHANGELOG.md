@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.36
+
+- The second user's login is checked like the first one's. A refused login
+  that the application shows at another address (`/login?error=1`) used to
+  count as signed in, and the comparison between the two users was then made
+  with a visitor. A slow login gets up to eight seconds instead of one.
+
 ## 0.2.35
 
 - `--login-body` and `--login-fields`: a login the application refuses is

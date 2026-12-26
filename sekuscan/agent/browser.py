@@ -946,7 +946,8 @@ class BrowserSession:
             out[key] = text
         return out
 
-    def _login_refused(self, endpoint: str, response: Any) -> Optional[str]:
+    def _login_refused(self, endpoint: str, response: Any,
+                       request: Any = None) -> Optional[str]:
         """Why the application's own answer says this login did not work.
 
         A cookie alone proves nothing: most applications hand one out before
@@ -966,7 +967,7 @@ class BrowserSession:
                 if not location or settle.origin_of(urljoin(url, location)) != settle.origin_of(endpoint):
                     break
                 url = urljoin(url, location)
-                page = self.context.request.get(url, timeout=self.timeout_ms, max_redirects=0)
+                page = (request or self.context.request).get(url, timeout=self.timeout_ms, max_redirects=0)
                 text, headers = page.text() or "", page.headers or {}
             if len(_PASSWORD_INPUT_RE.findall(text)) == 1 and not _SIGNED_IN_RE.search(text):
                 return "the login was refused: it answered with the sign-in form again (%s)" % (
@@ -1311,6 +1312,11 @@ class BrowserSession:
                 max_redirects=0, headers=dict(self.secondary_headers) or None)
             if not response.ok and not 300 <= response.status < 400:
                 raise ValueError("secondary login answered HTTP %d" % response.status)
+            # A follow-up endpoint adds to an identity that is already proven.
+            refused = None if before else self._login_refused(
+                login_url, response, self._secondary_request)
+            if refused:
+                raise ValueError(refused)
             state = self._secondary_request.storage_state()
             cookies = {c["name"]: c["value"]
                        for c in (state.get("cookies") or []) if c.get("name")}
@@ -1425,19 +1431,20 @@ class BrowserSession:
             page.wait_for_timeout(min(self.timeout_ms, 1000))
 
             # "Any cookie/localStorage entry exists" is too weak: a FAILED
-            # login commonly still sets an analytics or CSRF cookie. Still
-            # being on the exact login url with the password field present is
-            # not proof of failure either (some apps re-render the same route
-            # on success), but it is strong evidence against success. This
-            # tightens, rather than replaces, the state check below.
-            still_on_login_form = False
-            try:
-                still_on_login_form = (
-                    page.url == login_url and
-                    page.locator("input[type='password']").count() > 0)
-            except Exception:
-                pass
-            if still_on_login_form:
+            # login commonly still sets an analytics or CSRF cookie. Nor is
+            # the address enough: a refusal is often shown at `/login?error=1`.
+            # One password field still in sight on a page that offers no
+            # sign-out is a refusal. A slow login gets some more time.
+            fields = page.locator("input[type='password']:visible")
+            for _ in range(28):
+                try:
+                    if fields.count() == 0 or page.url != login_url and (
+                            fields.count() > 1 or _SIGNED_IN_RE.search(page.inner_text("body"))):
+                        break
+                except Exception:              # noqa: BLE001 - it is navigating
+                    pass
+                page.wait_for_timeout(250)
+            else:
                 raise ValueError(
                     "secondary login form is still present after submit - "
                     "login did not appear to succeed")
