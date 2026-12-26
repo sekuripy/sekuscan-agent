@@ -210,6 +210,43 @@ def resolve_captured_url(url: str, captured: str) -> str:
                .replace(CAPTURE_PLACEHOLDER, escaped))
 
 
+def _app_headers(session: Any, url: Optional[str]) -> dict[str, str]:
+    """The token the application's own page sends to this very origin.
+
+    An Angular, React or Vue application keeps its session in the page and
+    sends it as a header, so a probe made outside the page went out signed
+    out. It goes only where the page itself sent it and never leaves the agent.
+    """
+    known = getattr(session, "_app_headers", None)
+    return dict(known.get(settle.origin_of(url)) or {}) if isinstance(known, dict) else {}
+
+
+def _primary_headers(session: Any, directive: Directive) -> dict[str, str]:
+    """The headers that make a raw probe the signed-in user's request."""
+    if directive.auth_profile != "primary" or directive.anonymous:
+        return {}
+    own = {k.lower(): v for k, v in (directive.headers or {}).items()}
+    # A request imitating another site's page: that page has the cookies, but
+    # not a token kept by ours.
+    foreign = (own.get("sec-fetch-site") == "cross-site"
+               or "origin" in own and own["origin"] != settle.origin_of(directive.url or ""))
+    headers = {} if foreign else {
+        k: v for k, v in _app_headers(session, directive.url).items()
+        if k.lower() not in own}
+    if session.extra_headers and session.credentials_allowed(directive.url):
+        headers.update(session.extra_headers)
+    return headers
+
+
+def _drop_app_headers(headers: Any, url: str, next_url: str,
+                      app_headers: dict[str, str]) -> None:
+    """A redirect to another origin does not take the page's token along."""
+    if headers and settle.origin_of(url) != settle.origin_of(next_url):
+        for name, value in app_headers.items():
+            if headers.get(name) == value:
+                del headers[name]
+
+
 def _strip_credentials(session: Any, headers: dict[str, Any],
                        captured: str = "") -> None:
     """Drop the operator's session headers and any Cookie override from
@@ -911,6 +948,13 @@ def _fill_submit(session: BrowserSession, directive: Directive,
 
     original_form_method = None
     override_method = str(directive.form_method or "").upper()
+    if not override_method and any(
+            secret_name(v) for v in (directive.values or {}).values()) \
+            and not form.get_attribute("method"):
+        # A login form that names no method is sent by its script (Angular,
+        # React, Vue). As a POST it is still sent by its script, and if the
+        # script fails the browser cannot put the password into a URL.
+        override_method = "POST"
     if override_method:
         if override_method not in ("GET", "POST"):
             return Outcome(action_result=ActionResult(
@@ -937,8 +981,9 @@ def _fill_submit(session: BrowserSession, directive: Directive,
             # when the form handler stayed on the same document (even on an
             # early refusal or an exception after the mutation).
             try:
+                # Not the default 15 s: after a login the form is usually gone.
                 form.evaluate("(f, method) => { f.method = method; }",
-                              original_form_method)
+                              original_form_method, timeout=500)
             except Exception:
                 pass
 
@@ -1449,9 +1494,15 @@ def _wait_until_fillable(field: Any, budget_ms: int = FILL_REVEAL_MS) -> bool:
         time.sleep(_FILL_POLL_MS / 1000.0)
 
 
+def _field_selectors(name: str) -> tuple[str, ...]:
+    """Where the field `name` may be found; the last one is Angular's form of
+    it, whose number changes on every visit (`InputSpec.name`)."""
+    return (f'[name="{name}"]', f'#{name}', f'[name^="ng.form"][name$=".{name}"]')
+
+
 def _field_type(form: Any, name: str) -> str:
     """The `type` of the field `_fill_field` would fill, or ""."""
-    for sel in (f'[name="{name}"]', f'#{name}'):
+    for sel in _field_selectors(name):
         try:
             field = form.locator(sel).first
             if field.count():
@@ -1491,8 +1542,7 @@ def _gone(form: Any) -> bool:
 
 
 def _fill_field(form: Any, name: str, value: str) -> bool:
-    candidates = [f'[name="{name}"]', f'#{name}']
-    for sel in candidates:
+    for sel in _field_selectors(name):
         try:
             field = form.locator(sel).first
             if field.count() == 0:
@@ -1862,9 +1912,7 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
     # non-ASCII character outright, and a request line cannot carry one: such
     # a probe was never sent, and its "failure" slowed the scan down.
     target = re.sub(r"[^!-~]+", lambda bad: quote(bad.group()), target)
-    headers = (dict(session.extra_headers)
-               if session.extra_headers and not directive.anonymous
-               and session.credentials_allowed(directive.url) else {})
+    headers = _primary_headers(session, directive)
     headers.update(directive.headers or {})
     headers.setdefault("Host", parsed.netloc)
     headers.setdefault("Connection", "close")
@@ -2247,9 +2295,10 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
     # Without this, a bearer or custom-header session would authenticate ordinary
     # page traffic while every direct probe replayed unauthenticated. Cookie auth
     # survives only because the request context shares the browser's cookie jar.
-    if (directive.auth_profile == "primary" and not directive.anonymous and
-            session.extra_headers and session.credentials_allowed(directive.url)):
-        kwargs["headers"] = dict(session.extra_headers)
+    primary = _primary_headers(session, directive)
+    app_headers = _app_headers(session, directive.url)
+    if primary:
+        kwargs["headers"] = primary
     elif (directive.auth_profile == "secondary" and not directive.anonymous and
             getattr(session, "secondary_headers", None) and
             session.credentials_allowed(directive.url)):
@@ -2387,6 +2436,7 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
                 if (_has_secret_handle(directive.body)
                         or _has_capture_placeholder(directive.body)):
                     kwargs.pop("data", None)
+            _drop_app_headers(kwargs.get("headers"), url, next_url, app_headers)
             if urlparse(next_url).netloc.lower() != urlparse(url).netloc.lower():
                 hdrs = kwargs.get("headers")
                 if isinstance(hdrs, dict):
@@ -2520,10 +2570,7 @@ def _build_probe_spec(session: BrowserSession, directive: Directive
     the same cookie-override refusal `_probe_http` itself can hit - so the
     caller can fail just THIS directive without touching the rest of the batch.
     """
-    headers: dict[str, str] = {}
-    if (directive.auth_profile == "primary" and not directive.anonymous and
-            session.extra_headers and session.credentials_allowed(directive.url)):
-        headers.update(session.extra_headers)
+    headers = _primary_headers(session, directive)
     if directive.headers:
         headers.update(directive.headers)
     if directive.cookie_name and directive.cookie_value is not None:
@@ -2556,6 +2603,7 @@ def _build_probe_spec(session: BrowserSession, directive: Directive
         # Names the async hop loop must drop when a redirect leaves
         # `credential_origins` (it carries no session object).
         "credential_headers": list(session.extra_headers or {}),
+        "app_headers": _app_headers(session, directive.url),
         # ... and whether the BODY is a credential too. The worker gets the
         # body already resolved, so it cannot see the handle itself; 307 and
         # 308 keep the body across a hop, so without this the operator's

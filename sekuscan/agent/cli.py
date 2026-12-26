@@ -2188,6 +2188,11 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
     if broken:
         print("error: the scan ended early: " + broken, file=sys.stderr)
         code = max(code, ci.EXIT_ERROR)
+    if interrupted:
+        # A job's time limit sends SIGTERM: half a scan must not read as a pass.
+        print("error: the scan was stopped before it finished; the report is "
+              "partial", file=sys.stderr)
+        code = max(code, ci.EXIT_ERROR)
     if too_new:
         print("gate      : the engine is newer than this agent; upgrade it")
         code = max(code, ci.EXIT_ERROR)

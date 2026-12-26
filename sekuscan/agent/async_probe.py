@@ -38,6 +38,7 @@ import asyncio
 import base64
 import binascii
 from .bodies import is_streaming_body
+from .settle import origin_of
 from concurrent.futures import TimeoutError as FuturesTimeout
 import logging
 import threading
@@ -395,6 +396,10 @@ class AsyncProbeWorker:
                     if spec.get("body_has_secret"):
                         data = None
                         wire_data = None
+                if origin_of(next_url) != origin_of(url):
+                    # The page's own token stays with its origin.
+                    own = spec.get("app_headers") or {}
+                    headers = {k: v for k, v in headers.items() if own.get(k) != v}
                 if (urlparse(next_url).netloc.lower()
                         != urlparse(url).netloc.lower()):
                     headers = {k: v for k, v in headers.items()

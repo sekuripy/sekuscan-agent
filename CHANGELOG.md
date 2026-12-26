@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.34
+
+- A scan that is stopped before it finishes (Ctrl-C, or the time limit of a CI
+  job) exits with code 3. It used to exit with 0, so half a scan looked like a
+  pass. The partial report is still written.
+- Signing in works on login forms that name no `method`, as most Angular, React
+  and Vue applications have. The agent refused to type the password into them,
+  and the scan ran as an anonymous visitor.
+- An application that keeps its session token in the page, not in a cookie, is
+  tested signed in. Before, only what the browser itself loaded was. The token
+  goes only to the address the application itself sends it to.
+- One Angular form is tested once, not once per visit.
+
 ## 0.2.33
 
 - A request that a page sends and that is not answered before the next step

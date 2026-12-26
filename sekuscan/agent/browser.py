@@ -26,7 +26,7 @@ from ..protocol.models import (AGENT_VERSION, CaptureRules, ConsoleEvent,
                                NetworkEvent, ScopeRules, StateSnapshot,
                                page_set_header)
 from ..protocol import grpcweb
-from . import driver_env
+from . import driver_env, settle
 from . import relay as relaymod
 from .bodies import decode_body, is_streaming_body
 from .interaction import registry_script
@@ -337,6 +337,9 @@ class BrowserSession:
         self.browser_name = browser_name
         self.ignore_https_errors = ignore_https_errors
         self.extra_headers = extra_headers or {}
+        #: origin -> the token header its own page last sent there with
+        #: success. See `execute._app_headers`.
+        self._app_headers: dict[str, dict[str, str]] = {}
         redaction.register_operator_headers(self.extra_headers)
         self.preset_cookies = cookies or {}
         self.cookie_url = cookie_url
@@ -1935,6 +1938,8 @@ class BrowserSession:
                         if str(pair.get("name", "")).lower() == "set-cookie"
                     ], [])
                 req_headers = _safe(lambda: request.headers, {}) or {}
+                _safe(lambda: self._note_app_headers(
+                    request.url, resource_type, response.status, req_headers), None)
                 mime = (headers.get("content-type") or "").split(";")[0].strip()
                 body: Optional[str] = None
                 length = None
@@ -2217,6 +2222,19 @@ class BrowserSession:
         except Exception:
             return True  # cannot prove it is clean, so rebuild it
         return bool(state.get("cookies"))
+
+    #: What a page's script signs its requests with instead of a cookie.
+    APP_TOKEN_HEADERS = frozenset(("authorization", "x-auth-token", "x-access-token"))
+
+    def _note_app_headers(self, url: str, resource_type: str, status: Any,
+                          headers: dict[str, str]) -> None:
+        if resource_type not in ("fetch", "xhr") or status in (401, 403):
+            return   # `Bearer null` before the login answers 401
+        sent = {k: v for k, v in headers.items()
+                if k.lower() in self.APP_TOKEN_HEADERS and v
+                and k.lower() not in {h.lower() for h in self.extra_headers}}
+        if sent:
+            self._app_headers[settle.origin_of(url)] = sent
 
     def credentials_allowed(self, url: Optional[str]) -> bool:
         """Whether the operator's primary session headers may go to `url`.

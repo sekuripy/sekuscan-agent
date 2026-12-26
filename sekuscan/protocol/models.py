@@ -15,7 +15,7 @@ import os
 import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 PROTOCOL_VERSION = "0.1"
 
@@ -33,7 +33,7 @@ PROTOCOL_VERSION = "0.1"
 #:
 #: `bin/sekuscan-agent-export` reads this line to stamp the published wheel,
 #: so keep it a plain string literal on one line.
-VERSION = "0.2.33"
+VERSION = "0.2.34"
 
 #: The report sections the agent reads after saving the report. The engine
 #: stores them apart and serves them on `report.json?sections=`, so the agent
@@ -391,6 +391,14 @@ class InputSpec(BaseModel):
     readonly: bool = False
     maxlength: Optional[int] = None
     options: list[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def _without_angulars_counter(cls, name: Optional[str]) -> Optional[str]:
+        """Angular names a field `ng.form0.email` and counts up on every visit.
+        One login form was taken for 40 different ones, a third of a scan; the
+        application itself calls the field `email`."""
+        return re.sub(r"^ng\.form\d+\.(?=.)", "", name) if name else name
 
 
 class SubresourceSpec(BaseModel):
