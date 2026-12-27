@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.37
+
+- A test upload opens the page that holds the upload form. When another page
+  with any form was still open, the agent looked for the file field there and
+  gave up, so the upload was not tested.
+
 ## 0.2.36
 
 - The second user's login is checked like the first one's. A refused login

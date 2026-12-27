@@ -1296,7 +1296,11 @@ def _upload_file(session: BrowserSession, directive: Directive,
     page = session.page
     selector = directive.selector or "form"
     form = page.locator(selector).first
-    if form.count() == 0 and directive.url and guard.allowed(directive.url):
+    # As in `_fill_submit`: `body > form` matches a form on whatever page an
+    # earlier probe left open, and that one has no file input.
+    if (directive.url and guard.allowed(directive.url)
+            and (urldefrag(directive.url)[0] != urldefrag(page.url or "")[0]
+                 or form.count() == 0)):
         page.goto(directive.url, wait_until="domcontentloaded")
         _settle(page)
         form = page.locator(selector).first
