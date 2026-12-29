@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.38
+
+- A test that signs in with a login the page itself offers can use the session
+  it was given. The agent hides the signature of a signed token (JWT) from the
+  service, so the next request carried the hidden form and was refused. The
+  agent now puts the real signature back, only on requests to the host that
+  issued it, and only for sessions the test opened. Your own session is not
+  part of this, and the signature still never leaves your machine.
+
 ## 0.2.37
 
 - A test upload opens the page that holds the upload form. When another page

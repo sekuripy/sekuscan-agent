@@ -497,6 +497,38 @@ def _credentials_only_for_its_own_host(directive: Directive) -> Directive:
     return directive.model_copy(update={"anonymous": True})
 
 
+#: `(host, token with its signature blanked) -> token`, for cookies answered to
+#: an anonymous probe. Such a cookie belongs to a sign-in the scan made for
+#: itself, never to the operator's session.
+_ISSUED_TOKENS: dict[tuple[str, str], str] = {}
+_MAX_ISSUED_TOKENS = 64
+_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}")
+_BLANKED_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.<redacted-signature>")
+
+
+def _remember_issued_tokens(directive: Directive, url: str, values: Any) -> None:
+    """The engine is told an issued JWT without its signature (`redact_text`),
+    so it could never use a session it opened itself. The whole one stays here."""
+    if not directive.anonymous:
+        return
+    for value in values:
+        for token in _TOKEN_RE.findall(str(value)):
+            while len(_ISSUED_TOKENS) >= _MAX_ISSUED_TOKENS:
+                _ISSUED_TOKENS.pop(next(iter(_ISSUED_TOKENS)))
+            _ISSUED_TOKENS[(_host_of(url), redact_text(token))] = token
+
+
+def _with_issued_tokens(directive: Directive) -> Directive:
+    """An anonymous probe's `Cookie` with the signatures this host issued put back."""
+    cookie = (directive.headers or {}).get("Cookie") or ""
+    if not directive.anonymous or "<redacted-signature>" not in cookie:
+        return directive
+    host = _host_of(directive.url or "")
+    whole = _BLANKED_TOKEN_RE.sub(
+        lambda m: _ISSUED_TOKENS.get((host, m.group(0)), m.group(0)), cookie)
+    return directive.model_copy(update={"headers": {**directive.headers, "Cookie": whole}})
+
+
 def _pre_authorize(directive: Directive,
                    guard: ScopeGuard,
                    policy: LocalExecutionPolicy) -> Optional[Outcome]:
@@ -542,7 +574,7 @@ def execute(session: BrowserSession, directive: Directive, guard: ScopeGuard,
     refusal = _pre_authorize(directive, guard, policy)
     if refusal is not None:
         return refusal
-    directive = _credentials_only_for_its_own_host(directive)
+    directive = _with_issued_tokens(_credentials_only_for_its_own_host(directive))
     secret_refusal = (_secret_in_body_refused(session, directive)
                       if kind in ("probe_http", "probe_ws") else None)
     if secret_refusal:
@@ -2473,7 +2505,11 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
     except Exception:
         pass
     try:
-        set_cookie = _set_cookie_values(_response_header_pairs(response))
+        pairs = _response_header_pairs(response)
+        set_cookie = _set_cookie_values(pairs)
+        _remember_issued_tokens(directive, url, [
+            pair.get("value", "") if isinstance(pair, dict) else pair[1] for pair in pairs or ()
+            if str(pair.get("name", "") if isinstance(pair, dict) else pair[0]).lower() == "set-cookie"])
     except Exception:
         pass
     body = ""
@@ -2659,6 +2695,7 @@ def _outcome_from_async_result(directive: Directive, spec: dict[str, Any],
         pass
     set_cookie = [redact_text(str(value), 400)
                   for value in (raw.get("set_cookie") or [])]
+    _remember_issued_tokens(directive, raw.get("url") or spec["url"], raw.get("set_cookie") or [])
     body = ""
     body_length = 0
     declared_length = raw.get("declared_length")
@@ -2762,7 +2799,7 @@ def execute_batch(session: BrowserSession, directives: list[Directive],
         if refusal is not None:
             outcomes[i] = refusal
             continue
-        directive = _credentials_only_for_its_own_host(directive)
+        directive = _with_issued_tokens(_credentials_only_for_its_own_host(directive))
         unbatchable = _secret_in_body_refused(session, directive) or _not_batchable(directive)
         if unbatchable:
             outcomes[i] = Outcome(action_result=ActionResult(
