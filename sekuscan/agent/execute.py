@@ -582,6 +582,7 @@ def execute(session: BrowserSession, directive: Directive, guard: ScopeGuard,
             directive_id=directive.id, kind=kind, ok=False,
             error="refused: " + secret_refusal), capture_state=False)
 
+    session.refused_redirect = ""
     try:
         if kind == "navigate":
             outcome = _navigate(session, directive)
@@ -629,6 +630,12 @@ def execute(session: BrowserSession, directive: Directive, guard: ScopeGuard,
                                        detail={"url": directive.url}),
             load_error=f"{type(exc).__name__}: {exc}"[:200],
             capture_state=(kind != "probe_http"))
+        # `route.abort()` on a redirect off the target reads as a dead page.
+        # It was our refusal, not a target that did not answer.
+        if session.refused_redirect and "ERR_FAILED" in str(exc):
+            outcome.action_result.error = "refused: out of scope"
+            outcome.action_result.refused_reason = (
+                "redirects outside scope: %s" % session.refused_redirect[:300])
 
     if kind in _NAVIGATING_KINDS:
         _contain_offscope_navigation(session, guard, outcome, kind)

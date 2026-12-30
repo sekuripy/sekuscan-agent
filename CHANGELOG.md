@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.39
+
+- A page that redirects outside your scope is reported as refused by the
+  agent, with the address it pointed to. It used to be reported as a page that
+  did not answer. The redirect was not followed before either.
+
 ## 0.2.38
 
 - A test that signs in with a login the page itself offers can use the session

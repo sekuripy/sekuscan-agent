@@ -468,6 +468,8 @@ class BrowserSession:
         # navigation off-scope, a `--deny` match, an off-scope redirect
         # hop). Separate from `egress` on purpose - see `_record_egress`.
         self.safety_incidents = 0
+        # Where the redirect we refused during this directive pointed.
+        self.refused_redirect = ""
         self._pw = None
         self.browser = None
         self._tabs_cdp: Any = None
@@ -2197,6 +2199,8 @@ class BrowserSession:
         if (count_safety_incident and entry.get("blocked")
                 and not _is_unreachable_destination(entry.get("url"))):
             self.safety_incidents += 1
+        if entry.get("blocked") and entry.get("via_redirect_from"):
+            self.refused_redirect = str(entry.get("url") or "")
         if len(self.egress) < 200:
             self.egress.append(entry)
 

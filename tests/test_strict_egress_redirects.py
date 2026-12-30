@@ -147,5 +147,36 @@ def test_control_without_strict_egress_the_chain_leaks_too():
         assert any(h.startswith("/chain/c2/fetch") for h in hits)
 
 
+
+def test_a_refused_redirect_is_our_refusal_and_a_dead_page_is_not():
+    """It read "net::ERR_FAILED", so the report counted it as a target that never
+    answered and called the scan partial (23 probes of one scan, 2026-12-29)."""
+    from sekuscan.agent.execute import execute
+    from sekuscan.agent.scope import ScopeGuard
+    from sekuscan.protocol.models import Directive, ScopeRules
+
+    with _servers() as (other_hits, port):
+        base = "http://127.0.0.1:%d/" % port
+        for strict in (False, True):
+            s = BrowserSession(headless=True, timeout_ms=8000, capture=CaptureRules(),
+                               scope_origins=[base], strict_egress=strict)
+            s.start()
+            try:
+                def go(path):
+                    return execute(s, Directive(id="d", kind="navigate", url=base + path),
+                                   ScopeGuard(ScopeRules(origins=[base])), CaptureRules(),
+                                   "", 1).action_result
+                refused = go("r/page")
+                s.page.context.route("**/dead", lambda route: route.abort())
+                dead = go("dead")
+            finally:
+                s.stop()
+            assert not refused.ok and refused.error == "refused: out of scope", refused
+            assert "/direct/r/page" in refused.refused_reason
+            assert not dead.ok and "ERR_FAILED" in dead.error, dead
+            assert not dead.refused_reason, dead
+    assert other_hits == []
+
+
 TestStrictEgressRedirects = unittest.skipUnless(HAVE_PLAYWRIGHT, "playwright not installed")(
     pytest_style.collect(globals(), "TestStrictEgressRedirects", __doc__))
