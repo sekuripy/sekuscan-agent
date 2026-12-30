@@ -178,8 +178,10 @@ UBIQUITOUS_VALUES = frozenset({"password", "admin", "administrator", "user", "gu
                                "test", "root", "demo", "login"})
 #: Protocol fields describing a page's structure (a field's type or name):
 #: never scrubbed, they are what the target wrote, not what was typed.
+#: `directive_id` is the engine's own random hex: with the password `123456`,
+#: `d_d019123456584932` came back blanked and the engine ended the scan.
 _STRUCTURAL_KEYS = frozenset({"type", "name", "id", "autocomplete", "input_type", "tag",
-                              "kind", "role"})
+                              "kind", "role", "directive_id"})
 SECRET_REDACTED = "<redacted:secret>"
 #: The shortest cut-off piece of a secret still scrubbed at a string's edge.
 _PARTIAL_MIN = 5

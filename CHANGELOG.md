@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.40
+
+- A scan with a short login password could end early with "unknown directive".
+  The agent removes your password from everything it sends, and it also removed
+  it from the random ids of the scan's own steps when those characters occurred
+  in one. A short password of digits or of the letters a to f was enough. Those
+  ids are now left alone. Your password is still removed everywhere else.
+
 ## 0.2.39
 
 - A page that redirects outside your scope is reported as refused by the

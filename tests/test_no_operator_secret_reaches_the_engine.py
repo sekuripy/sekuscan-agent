@@ -91,6 +91,15 @@ class TestNoOperatorSecretReachesTheEngine(unittest.TestCase):
         self.assertEqual(document["body_sample"],
                          "<input type=password> " + redaction.SECRET_REDACTED)
 
+    def test_our_own_directive_id_is_not_the_password(self):
+        """A shop's password was `123456`: one of 700 random ids contained it,
+        the engine did not know the blanked id and the scan ended after 30 s."""
+        redaction.register_secret_values(["123456"])
+        for name in ("d_d019123456584932", "d_00000000000012345"):   # inside, and cut off at the end
+            self.client._post("/v1/x", {"action_result": {"directive_id": name, "error": "is 123456"}})
+            self.assertEqual({"directive_id": name, "error": "is " + redaction.SECRET_REDACTED},
+                             json.loads(self.sent[-1])["action_result"])
+
     def test_nothing_registered_changes_nothing(self):
         redaction.register_secret_values([])
         self.client._post("/v1/x", {"a": "hunter22!x"})
