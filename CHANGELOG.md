@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.42
+
+- New option `--api-spec FILE`: gives the scan your OpenAPI or Swagger file when
+  the application does not serve it itself.
+
+- Signing in works on more applications: a form whose fields have no name, an
+  API that answers with a token instead of a cookie, and a page that keeps its
+  token in the browser's storage. The token is sent with writes too. A scan that
+  never managed to sign in now says so.
+
+- Pages built by Webpack or Next.js in development mode are drawn again. The
+  agent broke their scripts, so such a page stayed empty.
+
+- `Secure` cookies are sent to an application on 127.0.0.1 without HTTPS, as a
+  browser does. The scan was signed in on its pages and signed out in its tests.
+
+- A page that did not load because the network changed is loaded again.
+
+- The agent checks offline whether your application signs its sessions with a
+  key that is easy to guess. The signature of a session never leaves the agent.
+
+- With two accounts, the agent tells the engine which user, role and
+  organisation each login token names. The token's signature is not sent.
+
 ## 0.2.41
 
 - A scan from a cloud machine, a GitHub-hosted runner for example, no longer

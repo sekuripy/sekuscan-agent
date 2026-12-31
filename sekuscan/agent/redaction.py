@@ -349,6 +349,8 @@ def redact_headers(headers: dict[str, str]) -> dict[str, str]:
             token = value.split(" ", 1)[1]
             preview = jwt_preview(token)
             out[name] = f"Bearer {preview}" if preview else f"{REDACTED}:{len(value)}"
+        elif low in ("authorization", "x-auth-token", "x-access-token") and jwt_preview(value):
+            out[name] = str(jwt_preview(value))     # the token on its own, without `Bearer`
         elif low in SENSITIVE_HEADERS or low in _OPERATOR_HEADERS:
             out[name] = f"{REDACTED}:{len(value or '')}"
         else:

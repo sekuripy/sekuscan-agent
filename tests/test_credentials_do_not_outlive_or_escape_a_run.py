@@ -119,8 +119,8 @@ class CredentialsStopAtTheFirstHop(unittest.TestCase):
         # would not do: `max_redirects=0` already appears on the navigation
         # pre-flight paths, so a global count passes while a login POST still
         # follows redirects.
-        for marker in ("endpoint, data=body,", "endpoint, form=form_fields,",
-                       "login_url, form=fields,"):
+        for marker in ("endpoint, **how,", "endpoint, form=form_fields,",
+                       "login_url, **how,"):
             start = source.index(marker)
             self.assertIn("max_redirects=0", source[start:start + 220], marker)
 

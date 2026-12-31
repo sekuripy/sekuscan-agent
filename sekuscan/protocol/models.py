@@ -33,7 +33,7 @@ PROTOCOL_VERSION = "0.1"
 #:
 #: `bin/sekuscan-agent-export` reads this line to stamp the published wheel,
 #: so keep it a plain string literal on one line.
-VERSION = "0.2.41"
+VERSION = "0.2.42"
 
 #: The report sections the agent reads after saving the report. The engine
 #: stores them apart and serves them on `report.json?sections=`, so the agent
@@ -328,6 +328,9 @@ class RunCreateRequest(BaseModel):
     # in the URL). When set, the agent reads that mailbox itself and sends
     # the engine only the new mail addressed to it (`Observation.mail`).
     mailbox_address: Optional[str] = Field(default=None, max_length=200)
+    # The operator's own description of the API (OpenAPI or Swagger, JSON or
+    # YAML), as text. An API with no pages names its operations nowhere else.
+    api_spec: Optional[str] = Field(default=None, max_length=5_000_000)
     agent_version: str = AGENT_VERSION
     protocol_version: str = PROTOCOL_VERSION
     capabilities: AgentCapabilities = Field(default_factory=AgentCapabilities)

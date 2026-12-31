@@ -19,13 +19,15 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Optional
+import types
+from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
 from ..protocol.models import (AGENT_VERSION, CaptureRules, ConsoleEvent,
                                NetworkEvent, ScopeRules, StateSnapshot,
                                page_set_header)
 from ..protocol import grpcweb
+from ..protocol.login import answered_yes
 from . import driver_env, settle
 from . import relay as relaymod
 from .bodies import decode_body, is_streaming_body
@@ -294,6 +296,8 @@ def _json_object(text: str) -> dict[str, Any]:
         parsed = json.loads(text)
     except ValueError:
         return {}
+    if isinstance(parsed, list) and len(parsed) == 2 and isinstance(parsed[0], str):
+        parsed = parsed[1]             # Jackson's typed form: ["java.util.HashMap", {...}]
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -385,6 +389,11 @@ class BrowserSession:
         # directive, trace, or engine request.
         self.secondary_username = secondary_username
         self.secondary_password = secondary_password
+        self._login_bearers: set[str] = set()
+        #: profile -> the token of a login that set a cookie as well, see `try_spare_token`.
+        self._spare_tokens: dict[str, Any] = {}
+        self._spare_tries = 0
+        self._secondary_tried: set[str] = {secondary_login_url or ""}
         self.secondary_login_url = secondary_login_url
         self.secondary_login_fields = secondary_login_fields
         self.secondary_additional_login_urls = list(
@@ -978,7 +987,7 @@ class BrowserSession:
             log.debug("login answer could not be read", exc_info=True)
         return None
 
-    def _adopt_login_token(self, response: Any) -> bool:
+    def _adopt_login_token(self, response: Any, headers: Optional[dict[str, str]] = None) -> bool:
         """A login API that answers with a token and no cookie: the token is
         the session, sent as `Authorization: Bearer` to the credential origins
         like the operator's own `--bearer`."""
@@ -986,12 +995,66 @@ class BrowserSession:
             token = _login_token(_json_object(response.text() or ""))
         except Exception:                              # noqa: BLE001
             return False
-        if not token or any(k.lower() == "authorization" for k in self.extra_headers):
-            return False
-        self.extra_headers["Authorization"] = "Bearer " + token
-        redaction.register_operator_headers(self.extra_headers)
+        headers = self.extra_headers if headers is None else headers
+        if not token or any(k.lower() == "authorization" and v not in self._login_bearers
+                            for k, v in headers.items()):
+            return False                   # the operator's own; one of ours is renewed
+        headers["Authorization"] = "Bearer " + token
+        self._login_bearers.add(headers["Authorization"])
+        redaction.register_operator_headers(headers)
         log.info("login answered with a token; it is sent as the session")
         return True
+
+    def spare_login_text(self, profile: str) -> str:
+        """The login answer whose token waits until the cookie is refused."""
+        try:
+            return str(self._spare_tokens[profile].text())
+        except Exception:                              # noqa: BLE001 - none, or gone
+            return ""
+
+    def stored_login(self) -> tuple[str, Any]:
+        """The token the page keeps in its storage, and the session cookies."""
+        try:
+            held = self.page.evaluate("() => Object.fromEntries([localStorage, sessionStorage]"
+                                      ".flatMap(s => Object.entries(s)).slice(0, 60))")
+            cookies = {c["name"]: c["value"] for c in self.context.cookies()}
+        except Exception:                              # noqa: BLE001 - no storage on this page
+            return "", {}
+        return _login_token({k: _json_object(v) or v for k, v in held.items()}), cookies
+
+    def adopt_stored_token(self, before: tuple[str, Any]) -> None:
+        """Our sign-in through a page left a new token in its storage. Its
+        scripts send it themselves, the requests we make beside the page did
+        not (one application: signed in, and refused everywhere)."""
+        token, cookies = self.stored_login()
+        if not token or token == before[0] or not self.credentials_allowed(self.page.url):
+            return
+        answer = types.SimpleNamespace(text=lambda: json.dumps({"token": token}))
+        if cookies != before[1]:
+            self._spare_tokens["primary"] = answer     # the cookie first
+        else:
+            self._adopt_login_token(answer)
+
+    def spare_token(self, profile: str) -> bool:
+        return profile in self._spare_tokens and self._spare_tries < 8
+
+    def try_spare_token(self, profile: str, attempt: Callable[[], Any]) -> Optional[Any]:
+        """A login gave a cookie AND a token, we send the cookie, and a page
+        said 401. Some APIs only read the token (every probe of one scan was
+        refused while the report said "logged in"). Repeats the request with
+        it, and keeps it only when the 401 goes away."""
+        self._spare_tries += 1
+        response = self._spare_tokens.pop(profile)     # popped: `attempt` may end up here again
+        headers = self.secondary_headers if profile == "secondary" else self.extra_headers
+        if not self._adopt_login_token(response, headers):
+            return None
+        outcome = attempt()
+        if getattr(outcome.probe, "status", None) in (None, 401):
+            headers.pop("Authorization", None)
+            self._spare_tokens[profile] = response
+            return None
+        log.info("the application reads the token of the login, not its cookie")
+        return outcome
 
     def _record_login_response(self, url: str, response: Any,
                                content_type: str,
@@ -1016,7 +1079,8 @@ class BrowserSession:
     def _login_json_endpoint(self, endpoint: str, primary: bool = True,
                              body_template: Optional[str] = None,
                              username: Optional[str] = None,
-                             password: Optional[str] = None) -> bool:
+                             password: Optional[str] = None,
+                             as_form: bool = False) -> bool:
         r"""POST the configured JSON credentials to one explicit endpoint.
 
         The first endpoint establishes the primary session. Follow-up
@@ -1041,7 +1105,7 @@ class BrowserSession:
                 "{username}", json.dumps(login_username or "")[1:-1]
             ).replace(
                 "{password}", json.dumps(login_password or "")[1:-1])
-            json.loads(body)          # a template that broke is not a login
+            fields = json.loads(body)          # a template that broke is not a login
         except (TypeError, ValueError) as exc:
             self.json_login_error = "login body is not valid JSON: %s" % exc
             return False
@@ -1055,9 +1119,10 @@ class BrowserSession:
             # status. A 3xx is allowed through to that check rather than
             # treated as failure - a login that answers 302-to-dashboard is
             # the ordinary case.
+            how: dict[str, Any] = {"form": fields} if as_form else {
+                "data": body, "headers": {"content-type": "application/json"}}
             response = self.context.request.post(
-                endpoint, data=body,
-                headers={"content-type": "application/json"},
+                endpoint, **how,
                 timeout=self.timeout_ms, max_redirects=0)
         except Exception as exc:                       # noqa: BLE001
             self.json_login_error = "JSON login request failed: %s" % exc
@@ -1095,6 +1160,8 @@ class BrowserSession:
             if refused:
                 self.json_login_error = refused
                 return False
+            if changed:
+                self._spare_tokens["primary"] = response
             if not changed and self._adopt_login_token(response):
                 got = got or ["(token)"]
             elif got and not changed:
@@ -1113,8 +1180,9 @@ class BrowserSession:
                 "JSON login returned %d and set no %scookie"
                 % (response.status, suffix))
             return False
-        self._record_login_response(endpoint, response,
-                                     "application/json", authenticated=True)
+        self._record_login_response(
+            endpoint, response, "application/x-www-form-urlencoded" if as_form else "application/json",
+            authenticated=True)
         if primary:
             log.info("JSON login accepted, %d cookie(s) held", len(got))
         else:
@@ -1269,8 +1337,10 @@ class BrowserSession:
             pass
         return ok
 
-    def login_secondary_fields(self, login_url: str) -> bool:
-        """Log the second identity into an API accepting URL-encoded fields.
+    def login_secondary_fields(self, login_url: str, document: Optional[str] = None,
+                               as_form: bool = False) -> bool:
+        """Log the second identity into an API accepting URL-encoded fields,
+        or the JSON `document` that signed the first one in.
 
         This is explicit rather than a fallback from the rendered-form
         adapter: an API endpoint has no DOM form to inspect, so the operator
@@ -1301,8 +1371,9 @@ class BrowserSession:
                     kwargs["client_certificates"] = certs
                 self._secondary_request = self._pw.request.new_context(**kwargs)
             fields = self._login_fields(
-                self.secondary_login_fields or "",
+                document or self.secondary_login_fields or "",
                 self.secondary_username, self.secondary_password)
+            how: dict[str, Any] = {"data": fields} if document and not as_form else {"form": fields}
             # Same as the primary logins: stop at the
             # first hop so the second identity's credentials cannot be
             # forwarded, and let the cookie check that follows decide.
@@ -1310,7 +1381,7 @@ class BrowserSession:
             # context: a context-level header is replayed on every redirect
             # hop, including to an in-scope host outside `credential_origins`.
             response = self._secondary_request.post(
-                login_url, form=fields, timeout=self.timeout_ms,
+                login_url, **how, timeout=self.timeout_ms,
                 max_redirects=0, headers=dict(self.secondary_headers) or None)
             if not response.ok and not 300 <= response.status < 400:
                 raise ValueError("secondary login answered HTTP %d" % response.status)
@@ -1324,9 +1395,11 @@ class BrowserSession:
                        for c in (state.get("cookies") or []) if c.get("name")}
             fresh = {name: value for name, value in cookies.items()
                      if before.get(name) != value}
-            if not fresh:
+            if not fresh and not (document and self._adopt_login_token(response, self.secondary_headers)):
                 raise ValueError(
                     "secondary form login returned no new session cookie")
+            if fresh and document:
+                self._spare_tokens["secondary"] = response
             self.secondary_cookies = cookies
             return True
         except Exception as exc:
@@ -1355,6 +1428,28 @@ class BrowserSession:
             deny_substrings=self.deny_substrings,
             allow_subdomains=self.allow_subdomains,
             max_depth=self.max_depth).allowed)
+
+    def login_secondary_at(self, login_url: str, document: Optional[str] = None,
+                           as_form: bool = False) -> None:
+        """The first user's login page was found: try the second user there.
+
+        Without `login_url` the second login only looked at the start page,
+        and most applications keep their login elsewhere: every check that
+        compares two users stayed out of the scan. Once per page."""
+        if (self.secondary_username and self.secondary_password
+                and self._secondary_request is None and not self.secondary_login_fields
+                and login_url not in self._secondary_tried):
+            self._secondary_tried.add(login_url)
+            if (self.login_secondary_fields(login_url, document, as_form) if document
+                    else self.login_secondary(login_url)):
+                log.info("second user signed in at %s", login_url)
+
+    def _answered_yes(self, answer: Any) -> bool:
+        try:
+            return answered_yes(answer.status, answer.request.post_data, answer.text(),
+                                self.secondary_username, "set-cookie" in answer.all_headers())
+        except Exception:                  # noqa: BLE001 - the page has moved on
+            return False
 
     def login_secondary(self, login_url: str) -> bool:
         """Log the optional second identity in an isolated browser context.
@@ -1388,6 +1483,10 @@ class BrowserSession:
             page.set_default_timeout(self.timeout_ms)
             page.set_default_navigation_timeout(self.timeout_ms)
             page.goto(login_url, wait_until="domcontentloaded")
+            try:        # typed before React is ready, the fields are emptied again
+                page.wait_for_load_state("networkidle", timeout=3000)
+            except Exception:              # noqa: BLE001 - a page that never rests
+                pass
             landing_url = str(getattr(page, "url", "") or login_url)
             if not self._secondary_login_url_allowed(landing_url):
                 raise ValueError(
@@ -1395,7 +1494,8 @@ class BrowserSession:
 
             password = page.locator("input[type='password']").first
             if password.count() == 0:
-                raise ValueError("no password field on secondary login page")
+                raise ValueError("no password field on this page, the second account is "
+                                 "tried again where the first one signs in")
             form = password.locator("xpath=ancestor::form[1]")
             if form.count() == 0:
                 form = page.locator("form").first
@@ -1423,6 +1523,16 @@ class BrowserSession:
                 raise ValueError("no unambiguous username field on secondary login form")
             username.fill(self.secondary_username or "")
             password.fill(self.secondary_password or "")
+            answers: list[Any] = []
+            page.on("response", lambda r: answers.append(r) if r.request.method == "POST" else None)
+            # The token its page keeps in a script and sends as a header. Without
+            # it every request of this account is a 401, and no check that
+            # compares two accounts says anything (2026-12-31).
+            sent: dict[str, str] = {}
+            here = settle.origin_of(landing_url)
+            page.on("response", lambda r: sent.update(self._page_token(
+                r.request.resource_type, r.status, r.request.headers))
+                if settle.origin_of(r.url) == here else None)
 
             submit = form.locator(
                 "button[type='submit'], input[type='submit'], button").first
@@ -1431,6 +1541,10 @@ class BrowserSession:
             else:
                 password.press("Enter")
             page.wait_for_timeout(min(self.timeout_ms, 1000))
+            if not submit.count() and not answers and page.url == landing_url:
+                # Two fields and no button: a browser does not submit that on Enter.
+                _safe(lambda: form.evaluate("f => f.requestSubmit()"), None)
+                page.wait_for_timeout(min(self.timeout_ms, 1000))
 
             # "Any cookie/localStorage entry exists" is too weak: a FAILED
             # login commonly still sets an analytics or CSRF cookie. Nor is
@@ -1440,6 +1554,8 @@ class BrowserSession:
             fields = page.locator("input[type='password']:visible")
             for _ in range(28):
                 try:
+                    if any(self._answered_yes(answer) for answer in answers):
+                        break
                     if fields.count() == 0 or page.url != login_url and (
                             fields.count() > 1 or _SIGNED_IN_RE.search(page.inner_text("body"))):
                         break
@@ -1454,6 +1570,18 @@ class BrowserSession:
             state = context.storage_state()
             if not (state.get("cookies") or state.get("origins")):
                 raise ValueError("secondary login produced no browser session state")
+            if not self.secondary_headers:
+                for _ in range(12):         # its first page is asking for its data
+                    if sent:
+                        break
+                    page.wait_for_timeout(250)
+                if sent:
+                    self.secondary_headers = dict(sent)
+                    self._login_bearers.update(sent.values())
+                    redaction.register_operator_headers(self.secondary_headers)
+                elif not state.get("cookies"):
+                    any(_safe(lambda a=a: self._adopt_login_token(a, self.secondary_headers), False)
+                        for a in answers)
             # `_probe_ws` cannot use `_secondary_request` (a Playwright
             # APIRequestContext has no method to read its own cookie jar
             # back out) the way `_probe_http` does - it needs the flat
@@ -2321,13 +2449,15 @@ class BrowserSession:
     #: What a page's script signs its requests with instead of a cookie.
     APP_TOKEN_HEADERS = frozenset(("authorization", "x-auth-token", "x-access-token"))
 
+    def _page_token(self, resource_type: str, status: Any, headers: dict[str, str]) -> dict[str, str]:
+        if resource_type not in ("fetch", "xhr") or status in (401, 403):
+            return {}   # `Bearer null` before the login answers 401
+        return {k: v for k, v in headers.items() if k.lower() in self.APP_TOKEN_HEADERS and v}
+
     def _note_app_headers(self, url: str, resource_type: str, status: Any,
                           headers: dict[str, str]) -> None:
-        if resource_type not in ("fetch", "xhr") or status in (401, 403):
-            return   # `Bearer null` before the login answers 401
-        sent = {k: v for k, v in headers.items()
-                if k.lower() in self.APP_TOKEN_HEADERS and v
-                and k.lower() not in {h.lower() for h in self.extra_headers}}
+        sent = {k: v for k, v in self._page_token(resource_type, status, headers).items()
+                if k.lower() not in {h.lower() for h in self.extra_headers}}
         if sent:
             self._app_headers[settle.origin_of(url)] = sent
 

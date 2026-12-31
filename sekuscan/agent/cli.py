@@ -979,6 +979,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
               deny: Optional[list[str]] = None,
               allow_internal_targets: bool = False,
               test_data: Optional[list[str]] = None,
+              api_spec: Optional[str] = None,
               mailbox: Optional[str] = None,
               mailbox_address: Optional[str] = None,
               proxy_server: Optional[str] = None,
@@ -1127,6 +1128,15 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                                           secondary_bearer, auth_file)
     _say(quiet, f"session: {auth.describe()}")
 
+    api_description = None
+    if api_spec:
+        try:
+            with open(api_spec, encoding="utf-8-sig") as handle_:
+                api_description = handle_.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"error: --api-spec: cannot read {api_spec}: {exc}", file=sys.stderr)
+            return 2
+
     _owned_relays: list[Any] = []
     client = EngineClient(engine, api_key, **_engine_timeout_kw(engine_timeout),
                           **_engine_link(engine, proxy_server, proxy_username,
@@ -1239,6 +1249,7 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
             allow_internal_targets=allow_internal_targets,
             test_data=[OperatorDatum(**json.loads(item))
                        for item in (test_data or [])],
+            api_spec=api_description,
             mailbox_address=mailbox_address or None,
             secondary_session=bool(secondary.cookies or secondary.headers
                                    or secondary.bearer or secondary.has_form_login
@@ -2602,6 +2613,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                    dest="safe_get_urls",
                    help=adv("in-scope GET URL that may be fetched again to "
                             "check a side effect (repeatable)"))
+    g.add_argument("--api-spec", default=None, metavar="FILE",
+                   help="OpenAPI or Swagger file (JSON or YAML) that describes the API; "
+                        "every operation in it is tested")
     g.add_argument("--test-data", action="append", default=[], metavar="JSON",
                    help=adv('a value you authorise, named exactly: \'{"path":'
                             '"/cart/coupon","field":"code","value":"SAVE10",'

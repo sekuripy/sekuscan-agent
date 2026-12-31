@@ -11,6 +11,7 @@ from __future__ import annotations
 from concurrent.futures import TimeoutError as FuturesTimeout
 
 import base64
+import json
 import zlib
 
 import logging
@@ -30,13 +31,14 @@ from ..protocol.models import (ActionResult, CAPTURE_PLACEHOLDER, COOKIE_NAME_RE
 from ..protocol import grpcweb
 from . import relay as relaymod
 from . import settle
+from .signed import signed_with, told_by
 from .bodies import decode_body, is_streaming_body
 from .browser import NO_ANSWER_YET, BrowserSession, dispose_responses
 from .redaction import (SECRET_REDACTED, redact_cookie_header,
                         redact_headers, redact_secret_fields, redact_text,
                         register_secret_field)
-from . import pacing, transient
-from .scope import ScopeGuard
+from . import pacing, taint, transient
+from .scope import ScopeGuard, trusted_loopback, cookie_applies as _cookie_applies, with_loopback_cookies as _with_loopback_cookies
 
 log = logging.getLogger("sekuscan.agent.execute")
 
@@ -234,8 +236,26 @@ def _primary_headers(session: Any, directive: Directive) -> dict[str, str]:
         k: v for k, v in _app_headers(session, directive.url).items()
         if k.lower() not in own}
     if session.extra_headers and session.credentials_allowed(directive.url):
-        headers.update(session.extra_headers)
+        # A probe with a `Cookie` of its own is about that cookie. The token of
+        # our login beside it would have signed in every forged one.
+        headers.update({k: v for k, v in session.extra_headers.items() if "cookie" not in own
+                        or v not in getattr(session, "_login_bearers", ())})
     return headers
+
+
+def _own_token_header(session: Any, directive: Directive) -> dict[str, str]:
+    """`{lower-case header: value}` our own login's token travels in, for a capture.
+
+    Never one the operator supplied: that is a credential, like its cookie."""
+    if directive.auth_profile != "primary" or not session.credentials_allowed(directive.url):
+        return {}
+    held = {k.lower(): v for k, v in _app_headers(session, directive.url).items()}
+    for name, value in (getattr(session, "extra_headers", None) or {}).items():
+        if value in getattr(session, "_login_bearers", ()):
+            held[name.lower()] = value
+        else:
+            held.pop(name.lower(), None)
+    return held
 
 
 def _drop_app_headers(headers: Any, url: str, next_url: str,
@@ -273,7 +293,8 @@ def _perform_capture(request_context: Any, capture_from: Any,
                      guard: ScopeGuard, operator_cookies: Optional[dict] = None,
                      credential_check: Optional[Any] = None,
                      ignore_https_errors: Optional[bool] = None,
-                     fetched: Optional[list] = None) -> Any:
+                     fetched: Optional[list] = None,
+                     own_headers: Optional[dict] = None, jar: Any = None) -> Any:
     """Fetch `capture_from.url`, return its own regex match - or an
     `Outcome` describing why it could not, for the caller to return as-is.
 
@@ -304,7 +325,9 @@ def _perform_capture(request_context: Any, capture_from: Any,
                 ok=False, error=("capture cookie read failed: %s" % exc)[:250]),
                 capture_state=False)
         raw_value = next((str(item.get("value") or "") for item in cookies
-                          if str(item.get("name") or "") == cookie_name), None)
+                          if str(item.get("name") or "") == cookie_name),
+                         # a session that is a header: asked for by its name
+                         (own_headers or {}).get(cookie_name.lower()))
         if raw_value is None:
             return Outcome(action_result=ActionResult(
                 ok=False, error="capture cookie was not present"),
@@ -336,7 +359,7 @@ def _perform_capture(request_context: Any, capture_from: Any,
                 "fail_on_status_code": False, "max_redirects": 0}
             if ignore_https_errors is not None:
                 fetch_kwargs["ignore_https_errors"] = ignore_https_errors
-            response = request_context.fetch(url, **fetch_kwargs)
+            response = request_context.fetch(url, **_with_loopback_cookies(jar, url, fetch_kwargs))
             if fetched is not None:
                 fetched.append(response)
             location = response.headers.get("location")
@@ -591,7 +614,8 @@ def execute(session: BrowserSession, directive: Directive, guard: ScopeGuard,
         elif kind == "click":
             outcome = _click(session, directive)
         elif kind == "fill_submit":
-            outcome = _fill_submit(session, directive, guard)
+            outcome = (_api_login(session, directive, guard) if directive.body and not directive.selector
+                       else _fill_submit(session, directive, guard))
         elif kind == "upload_file":
             outcome = _upload_file(session, directive, guard)
         elif kind == "upload_cleanup":
@@ -705,6 +729,18 @@ def _contain_offscope_navigation(session: BrowserSession, guard: ScopeGuard,
 # --------------------------------------------------------------------------
 
 
+def _goto(page: Any, url: str) -> Any:
+    """Load `url`, once more when Chromium dropped the load because a network
+    interface came or went on this machine (a container start, a VPN, Wi-Fi).
+    That says nothing about the target, and the page was lost to the crawl."""
+    try:
+        return page.goto(url, wait_until="domcontentloaded")
+    except Exception as exc:
+        if "ERR_NETWORK_CHANGED" not in str(exc):
+            raise
+        return page.goto(url, wait_until="domcontentloaded")
+
+
 def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
     url = directive.url or ""
     # `--max-rps` applies to navigations as well as direct probes: a navigation is
@@ -722,7 +758,7 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
         # One navigation with the page's CSP not enforced, always switched
         # back afterwards. A real load, never the hash-route shortcut.
         with session.csp_bypassed():
-            response = session.page.goto(url, wait_until="domcontentloaded")
+            response = _goto(session.page, url)
             _settle(session.page)
         return Outcome(action_result=ActionResult(
             ok=True, detail={"url": session.page.url, "bypass_csp": True}),
@@ -760,7 +796,7 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
         return Outcome(action_result=ActionResult(ok=True,
                                                   detail={"url": page.url}),
                        http_status=None)
-    response = page.goto(url, wait_until="domcontentloaded")
+    response = _goto(page, url)
     status: Optional[int] = None
     if response is None:
         # same-document navigation (fragment only) - force a real load
@@ -769,6 +805,9 @@ def _navigate(session: BrowserSession, directive: Directive) -> Outcome:
     if response is not None:
         status = response.status
     _settle(page)
+    if directive.values.get("post_message"):
+        # a page's own message listener, asked with a message from elsewhere
+        taint.post_from_elsewhere(page, json.loads(directive.values["post_message"]))
     return Outcome(action_result=ActionResult(ok=True, detail={"url": page.url}),
                    http_status=status)
 
@@ -934,6 +973,29 @@ def _click(session: BrowserSession, directive: Directive) -> Outcome:
                                                       "url": page.url}))
 
 
+def _api_login(session: BrowserSession, directive: Directive, guard: ScopeGuard) -> Outcome:
+    """Send the account to a JSON login that has no page.
+
+    `body` is the document with `{username}` and `{password}` in it; the
+    password itself is filled in here. With a form's content type its fields
+    are sent as a form."""
+    decision = guard.check(directive.url or "")
+    values = {name: resolve_secret(value) for name, value in (directive.values or {}).items()}
+    if not decision.allowed or not values.get("password"):
+        return Outcome(action_result=ActionResult(
+            ok=False, error="API login refused", refused_reason=decision.reason), capture_state=False)
+    session.json_login_error = None
+    as_form = "urlencoded" in str((directive.headers or {}).get("content-type") or "")
+    ok = session._login_json_endpoint(
+        directive.url, body_template=directive.body,
+        username=values.get("username"), password=values["password"], as_form=as_form)
+    if ok:
+        session.login_secondary_at(directive.url, directive.body, as_form)
+    # Not a failed directive: the engine reads a refusal from the answer.
+    return Outcome(action_result=ActionResult(
+        ok=True, detail={"api_login": ok, "why": session.json_login_error}), capture_state=True)
+
+
 def _fill_submit(session: BrowserSession, directive: Directive,
                  guard: ScopeGuard) -> Outcome:
     page = session.page
@@ -947,7 +1009,7 @@ def _fill_submit(session: BrowserSession, directive: Directive,
         # browser on a different document while the old form still exists in
         # the DOM. Reusing it sends the next proof to the attacker's action
         # rather than to the directive's target page.
-        page.goto(directive.url, wait_until="domcontentloaded")
+        _goto(page, directive.url)
         _settle(page)
         form = page.locator(selector).first
     if form.count() == 0:
@@ -956,7 +1018,7 @@ def _fill_submit(session: BrowserSession, directive: Directive,
             # keeps the same URL but contains no form.  The next proof still
             # names the original page, so reload it before falling back to a
             # generic selector.
-            page.goto(directive.url, wait_until="domcontentloaded")
+            _goto(page, directive.url)
             _settle(page)
             form = page.locator(selector).first
     if form.count() == 0:
@@ -1010,10 +1072,15 @@ def _fill_submit(session: BrowserSession, directive: Directive,
                 error=f"form proof refused: method override failed: {exc}"[:300]),
                 capture_state=True)
 
+    signs_in = any(secret_name(v) == "password" for v in (directive.values or {}).values())
+    before = session.stored_login() if signs_in else None
     try:
-        return _fill_submit_after_method(
+        outcome = _fill_submit_after_method(
             session, directive, page, form, form_action, override_method,
             original_form_method)
+        if before is not None:
+            session.adopt_stored_token(before)
+        return outcome
     finally:
         if override_method and original_form_method:
             # Do not let a proof-stage override bleed into the next directive
@@ -1150,6 +1217,8 @@ def _fill_submit_after_method(session: BrowserSession, directive: Directive,
     _settle_after_interaction(page, submit_token, extra_ms=400)
     # As after a click: what the script asked for may still be on its way.
     settle.drain_click_requests(page)
+    if any(secret_name(v) == "password" for v in (directive.values or {}).values()):
+        session.login_secondary_at(directive.url or page.url)
     return Outcome(action_result=ActionResult(
         ok=True, detail={"selector": directive.selector or "form",
                          "filled": list(filled),
@@ -1340,7 +1409,7 @@ def _upload_file(session: BrowserSession, directive: Directive,
     if (directive.url and guard.allowed(directive.url)
             and (urldefrag(directive.url)[0] != urldefrag(page.url or "")[0]
                  or form.count() == 0)):
-        page.goto(directive.url, wait_until="domcontentloaded")
+        _goto(page, directive.url)
         _settle(page)
         form = page.locator(selector).first
     if form.count() == 0:
@@ -1539,7 +1608,11 @@ def _wait_until_fillable(field: Any, budget_ms: int = FILL_REVEAL_MS) -> bool:
 
 def _field_selectors(name: str) -> tuple[str, ...]:
     """Where the field `name` may be found; the last one is Angular's form of
-    it, whose number changes on every visit (`InputSpec.name`)."""
+    it, whose number changes on every visit (`InputSpec.name`). `type=email`
+    is a field with no name, id or placeholder."""
+    kind = name.removeprefix("type=")
+    if kind != name and kind.isalpha():
+        return (f'input[type="{kind}"]' + (", input:not([type])" if kind == "text" else ""),)
     return (f'[name="{name}"]', f'#{name}', f'[name^="ng.form"][name$=".{name}"]')
 
 
@@ -1552,6 +1625,12 @@ def _field_type(form: Any, name: str) -> str:
                 return field.evaluate("el => (el.type || '').toLowerCase()") or ""
         except Exception:
             continue
+    try:                        # as `_fill_field`: a field with no name
+        field = form.get_by_placeholder(name, exact=True).first
+        if field.count():
+            return field.evaluate("el => (el.type || '').toLowerCase()") or ""
+    except Exception:
+        pass
     return ""
 
 
@@ -2067,34 +2146,6 @@ def _probe_raw_query(session: BrowserSession, directive: Directive,
                 pass
 
 
-def _cookie_applies(cookie: dict[str, Any], url: str) -> bool:
-    """Whether a browser-held cookie would actually be sent to `url`.
-
-    The domain check honours the cookie's scope: a HOST-ONLY cookie (no
-    leading dot) applies to that exact host only, while a DOMAIN-scoped cookie
-    (a leading dot) applies to subdomains too. A host-only `example.com` cookie
-    is therefore never replayed to `api.example.com`, matching what the browser
-    itself would do. The leading dot is not cosmetic - RFC 6265 (and
-    Playwright's own docs) use it to distinguish the two.
-    """
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    request_path = parsed.path or "/"
-
-    raw_domain = str(cookie.get("domain") or "").lower()
-    domain_cookie = raw_domain.startswith(".")
-    domain = raw_domain.lstrip(".")
-    host_ok = (host == domain) or (domain_cookie and host.endswith("." + domain))
-
-    path = str(cookie.get("path") or "/")
-    path_ok = (request_path == path or
-              request_path.startswith(path.rstrip("/") + "/"))
-
-    scheme_ok = (not cookie.get("secure")) or parsed.scheme == "https"
-
-    return host_ok and path_ok and scheme_ok
-
-
 def _cookie_wire_value(value: str) -> str:
     """Percent-encode a cookie value ONLY when RFC 6265 parsers would drop it
     raw (space, `"`, `,`, `\\`, control, non-ASCII)."""
@@ -2185,9 +2236,9 @@ def _content_length(headers: dict[str, str]) -> Optional[int]:
 _RATE_LIMIT_STATUSES = (429, 503)
 _RATE_LIMIT_MAX_SLEEP_S = 10.0     # never stall a scan on one hostile host
 # ponytail: the backoff sleeps the worker and its streak is per host, so one
-# page's 429s pause requests to every page. Measured harmless so far (an
-# always-429 page: ~1 s per refusal); scope it to the path through `pacing`
-# if a target ever shows the whole scan waiting on one page.
+# page's 429s pause requests to every page. Harmless for a short wait (an
+# always-429 page: ~1 s per refusal). A locked login asks for 15 minutes, see
+# `_rate_limit_pause`.
 
 #: Highest exponent the backoff will ever evaluate. Past this the
 #: `min()` below returns the ceiling anyway, so a larger shift buys
@@ -2195,6 +2246,8 @@ _RATE_LIMIT_MAX_SLEEP_S = 10.0     # never stall a scan on one hostile host
 _MAX_BACKOFF_SHIFT = 16
 _RATE_LIMIT_BASE_SLEEP_S = 0.5
 _rate_limit_streak: dict[str, int] = {}
+#: host -> the paths that refused since it last answered normally.
+_refusing: dict[str, set[str]] = {}
 
 
 _host_of = pacing.host_key
@@ -2251,6 +2304,7 @@ def _rate_limit_pause(host: str, status: Optional[int],
     """
     if not unanswered and status not in _RATE_LIMIT_STATUSES:
         _rate_limit_streak.pop(host, None)
+        _refusing.pop(host, None)
         if status is not None:
             pacing.answered(url)
         return 0.0
@@ -2262,6 +2316,15 @@ def _rate_limit_pause(host: str, status: Optional[int],
     if url:
         pacing.learn(url, asked or 1.0, silent=unanswered)
     if asked is not None:
+        refusing = _refusing.setdefault(host, set())
+        refusing.add(pacing.scope_key(url))
+        # One path that wants longer than we ever wait is a lock on that path
+        # (a login after five wrong passwords: 900 s). Ten seconds bring no
+        # answer there, and 13 of them in a row outlasted the watchdog, which
+        # then threw the browser and the whole batch away. `learn` above still
+        # paces the path.
+        if asked > _RATE_LIMIT_MAX_SLEEP_S and len(refusing) == 1:
+            return 0.0
         return min(asked, _RATE_LIMIT_MAX_SLEEP_S)
     # No guidance given: back off geometrically from a small base.
     #
@@ -2300,9 +2363,28 @@ def _probe_http(session: BrowserSession, directive: Directive,
                 retried: bool = False) -> Outcome:
     fetched: list = []
     try:
-        return _probe_http_hops(session, directive, capture, guard, retried, fetched)
+        outcome = _probe_http_hops(session, directive, capture, guard, retried, fetched)
     finally:
         dispose_responses(fetched)
+    return _with_spare_token(session, directive, capture, guard, outcome)
+
+
+_ANSWERS_401_ITSELF = re.compile(r"(?i)log-?in|sign-?in|auth|token|session|passw|otp|mfa|2fa")
+
+
+def _with_spare_token(session: BrowserSession, directive: Directive, capture: CaptureRules,
+                      guard: ScopeGuard, outcome: Outcome) -> Outcome:
+    """A request was answered 401 although we signed in: once more with the
+    token the login gave beside its cookie. A write too: a 401 did nothing. Not
+    at a login, where a 401 is a wrong password and counts towards a lock."""
+    if (getattr(outcome.probe, "status", None) != 401 or not session.spare_token(directive.auth_profile)
+            or directive.anonymous or ((directive.method or "GET").upper() != "GET"
+                                       and _ANSWERS_401_ITSELF.search(urlparse(directive.url or "").path))
+            or directive.raw_query or directive.browser_context
+            or any(name.lower() in ("authorization", "cookie") for name in directive.headers or {})):
+        return outcome
+    return session.try_spare_token(
+        directive.auth_profile, lambda: _probe_http(session, directive, capture, guard)) or outcome
 
 
 def _probe_http_hops(session: BrowserSession, directive: Directive,
@@ -2406,13 +2488,17 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
                     probe=probe, capture_state=False)
         else:
             request_context = session.context.request
+        # Never `storage_state()` of the browser's own context: it may open a page.
+        jar = None if directive.anonymous else (lambda: session.cookies()) if directive.auth_profile != "secondary" else (
+            lambda: (request_context.storage_state() or {}).get("cookies") or [])
         if directive.capture_from is not None:
             captured = _perform_capture(
                 request_context, directive.capture_from, guard,
                 operator_cookies=getattr(session, "preset_cookies", None),
                 credential_check=getattr(session, "credentials_allowed", None),
                 ignore_https_errors=_api_ignore_https_errors(session),
-                fetched=fetched)
+                fetched=fetched, own_headers=_own_token_header(session, directive),
+                jar=jar)
             if isinstance(captured, Outcome):
                 return captured
             if kwargs.get("data") is not None:
@@ -2438,7 +2524,7 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
                 # are OUR time, not the application's response time.
                 started = time.monotonic()
                 try:
-                    response = request_context.fetch(url, **kwargs)
+                    response = request_context.fetch(url, **_with_loopback_cookies(jar, url, kwargs))
                     fetched.append(response)
                     elapsed_s += time.monotonic() - started
                     break
@@ -2561,7 +2647,8 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
     if pause > 0:
         pacing.note_held(pause)
         time.sleep(pause)
-    if response.status == 429 and not retried and not redirected:
+    if (response.status == 429 and not retried and not redirected
+            and (_retry_after_seconds(headers) or 0.0) <= _RATE_LIMIT_MAX_SLEEP_S):
         # The target refused to process it - send it once more after the
         # pause. Concurrent batches against a target that admits few simultaneous requests
         # can otherwise see most probes answered 429. Do NOT do this after a
@@ -2586,9 +2673,32 @@ def _probe_http_hops(session: BrowserSession, directive: Directive,
     # would attribute a stale document to this probe. The agent enforces the
     # same rule (`outcome.capture_state and kind != "probe_http"`); this is
     # where it is decided.
+    detail: dict[str, Any] = {"status": response.status}
+    if directive.values.get("signing_keys"):
+        detail["signed_with"] = _known_signing_key(session, directive)
+    if directive.values.get("accounts"):
+        detail["accounts"] = {
+            "first": told_by(value for _where, _name, value in _held(session, directive)),
+            "second": told_by([*session.secondary_headers.values(), *session.secondary_cookies.values(),
+                               session.spare_login_text("secondary")])}
     return Outcome(
-        action_result=ActionResult(ok=True, detail={"status": response.status}),
+        action_result=ActionResult(ok=True, detail=detail),
         probe=probe, capture_state=False)
+
+
+def _held(session: Any, directive: Directive) -> list[tuple[str, str, str]]:
+    """`[(where, name, value)]`: the cookies and headers our own requests to this address carry."""
+    host = (urlparse(directive.url or "").hostname or "").lower()
+    held = [("cookie", str(c.get("name")), str(c.get("value"))) for c in session.cookies()
+            if host == (domain := str(c.get("domain") or "").lower().lstrip(".")) or host.endswith("." + domain)]
+    return held + [("header", name, value) for name, value in _primary_headers(session, directive).items()]
+
+
+def _known_signing_key(session: Any, directive: Directive) -> list[dict[str, str]]:
+    """Which of the engine's keys signed what our own requests carry (`agent/signed.py`)."""
+    keys = directive.values["signing_keys"].split("\n")
+    return [{"where": where, "name": name, **hit} for where, name, value in _held(session, directive)
+            if (hit := signed_with(value, keys))]
 
 
 # --------------------------------------------------------------------------
@@ -2891,6 +3001,19 @@ def execute_batch(session: BrowserSession, directives: list[Directive],
                     # of the final hop, so leave the 429 as the answer.
                     outcomes[position] = _probe_http(
                         session, directive, capture, guard, retried=True)
+        refused = [p for p in spec_positions if not directives[p].anonymous
+                   and getattr(outcomes[p].probe, "status", None) == 401]
+        for position in refused:
+            directive = _credentials_only_for_its_own_host(directives[position])
+            waiting = session.spare_token(directive.auth_profile)
+            outcomes[position] = _with_spare_token(session, directive, capture, guard, outcomes[position])
+            if waiting and not session.spare_token(directive.auth_profile):
+                # It was the token: the others of this batch went out without it too.
+                for other in refused:
+                    if other != position and directives[other].auth_profile == directive.auth_profile:
+                        outcomes[other] = _probe_http(
+                            session, _credentials_only_for_its_own_host(directives[other]), capture, guard)
+                break
         if pauses:
             pacing.note_held(max(pauses))
             time.sleep(max(pauses))
@@ -2938,7 +3061,7 @@ def _probe_page_context(session: BrowserSession, directive: Directive,
         # old page and send it across origins; the post-navigation check below
         # preserves that invariant.
         try:
-            session.page.goto(directive.url, wait_until="domcontentloaded")
+            _goto(session.page, directive.url)
         except Exception as exc:
             return Outcome(
                 action_result=ActionResult(
@@ -3066,6 +3189,8 @@ def _as_http_url(url: str) -> str:
 def _ws_cookie_header(session: BrowserSession, url: str) -> Optional[str]:
     try:
         cookies = session.context.cookies([_as_http_url(url)])
+        if trusted_loopback(urlparse(url).hostname):
+            cookies = [c for c in session.context.cookies() if _cookie_applies(c, _as_http_url(url))] or cookies
     except Exception:
         return None
     if not cookies:

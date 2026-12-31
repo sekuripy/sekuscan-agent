@@ -241,6 +241,7 @@ PAGE_HOOKS = r"""
             kind: 'listener_no_origin_check',
             url: String(location.href).slice(0, 300),
             excerpt: src.slice(0, 240),
+            source: src.slice(0, 4000),
           });
         }
       } catch (e) {}
@@ -407,7 +408,23 @@ PAGE_HOOKS = r"""
       return setAttr.apply(this, arguments);
     };
   } catch (e) {}
-  wrapMethod(window, 'eval', 'eval');
+  /* `eval(code)` sees the caller's local names only while `eval` is the
+     browser's own. Webpack's development builds run every module that way, and
+     behind a wrapper each one died with "exports is not defined": no React, no
+     Next.js page ever started. So the page gets the real one, and the watched
+     one only where a source holds something and the caller is not webpack. */
+  try {
+    let current = window.eval;
+    const watched = function (code) {
+      try { hit('eval', code, null); } catch (e) {}
+      return current(code);
+    };
+    Object.defineProperty(window, 'eval', {
+      configurable: true, enumerable: false,
+      get: () => (sources().some(([name]) => !/href|pathname/.test(name)) && !/webpack/i.test(String(new Error().stack)) ? watched : current),
+      set: (value) => { current = value; },
+    });
+  } catch (e) {}
   wrapMethod(window, 'setTimeout', 'setTimeout');
   wrapMethod(window, 'setInterval', 'setInterval');
   /* `Function` is not wrapped: an apply-based wrapper breaks
@@ -437,6 +454,32 @@ PAGE_HOOKS = r"""
   hookJquery();
 })();
 """
+
+
+_ADD_FRAME = """() => new Promise((done) => {
+  const frame = document.createElement('iframe');
+  frame.name = 'sks-sender';
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.style.display = 'none';
+  frame.onload = () => done();
+  frame.srcdoc = '<p></p>';
+  document.documentElement.appendChild(frame);
+})"""
+
+
+def post_from_elsewhere(page, messages: list) -> None:
+    """Hand these messages to the open page from another origin.
+
+    The sender is a sandboxed frame, so the page sees `event.origin` as
+    "null", which is no origin it could trust. Nothing leaves the browser."""
+    page.evaluate(_ADD_FRAME)
+    frame = page.frame(name="sks-sender")
+    if frame is None:
+        return
+    for message in messages:        # one at a time: a page that draws later shows only the last
+        frame.evaluate("(m) => parent.postMessage(m, '*')", message)
+        page.wait_for_timeout(200)
+    page.evaluate("() => { const f = document.querySelector('iframe[name=sks-sender]'); if (f) { f.remove(); } }")
 
 
 def taint_script(cap: int = 12) -> str:

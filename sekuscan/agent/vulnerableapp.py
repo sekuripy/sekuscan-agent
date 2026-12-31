@@ -187,6 +187,10 @@ def findings_from(report: dict[str, Any],
     """The report's vulnerabilities, one row per (path, type, CWE, method)."""
     out: list[dict[str, Any]] = []
     seen: set[tuple] = set()
+    # Their list names one method for a level that answers to several, usually
+    # GET. What a POST showed on an address that has a page too is sent as both.
+    pages = {path_of(s.get("url") or "") for s in (report.get("surfaces") or [])
+             if str(s.get("method") or "GET").upper() == "GET"}
     for issue in (report.get("issues") or []):
         if not include_candidates and issue.get("kind") != "finding":
             continue
@@ -215,12 +219,13 @@ def findings_from(report: dict[str, Any],
             if not url:
                 continue
             method = str(step.get("method") or "GET").upper()
-            for kind in (types or [None]):
-                key = (path_of(url), kind, cwe, method)
+            verbs = [method] + (["GET"] if method == "POST" and path_of(url) in pages else [])
+            for kind, verb in ((k, v) for k in (types or [None]) for v in verbs):
+                key = (path_of(url), kind, cwe, verb)
                 if key in seen:
                     continue
                 seen.add(key)
-                row = {"url": key[0], "cwe": cwe, "method": method,
+                row = {"url": key[0], "cwe": cwe, "method": verb,
                        "wascId": issue.get("wasc_id")}
                 if kind:
                     row["type"] = kind

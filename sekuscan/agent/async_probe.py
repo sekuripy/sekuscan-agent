@@ -45,6 +45,7 @@ import threading
 import time
 
 from . import driver_env, pacing, transient
+from .scope import trusted_loopback, with_loopback_cookies
 from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -78,8 +79,10 @@ class _Batch:
     page that is only slow is still waited for, and its time is its own.
     """
 
-    def __init__(self, size: int):
+    def __init__(self, size: int, secure: bool = False):
         self.size = size
+        #: This site sets `Secure` cookies: on a loopback address they are sent by hand.
+        self.secure = secure
         self.answered = 0
         self.slowest_s = 0.0
         self.repeated = False
@@ -277,7 +280,7 @@ class AsyncProbeWorker:
         primary = (await fresh(True)
                    if any(not spec.get("anonymous") for spec in specs) else None)
 
-        batch = _Batch(len(specs))
+        batch = _Batch(len(specs), secure=any(c.get("secure") for c in cookies))
 
         async def run(spec: dict[str, Any]) -> dict[str, Any]:
             context = await fresh(False) if spec.get("anonymous") else primary
@@ -350,6 +353,11 @@ class AsyncProbeWorker:
                     kwargs["headers"] = headers
                 if wire_data is not None:
                     kwargs["data"] = wire_data
+                if batch.secure and not spec.get("anonymous"):
+                    # A sibling that signs in puts a `Secure` cookie into the shared
+                    # jar, and the rest of the batch went out signed out.
+                    jar = (await context.storage_state()).get("cookies") or []
+                    kwargs = with_loopback_cookies(lambda: jar, url, kwargs, always=True)
                 # Same retry policy as the sync path - see `transient`.
                 for attempt in range(len(transient.RETRY_DELAYS_S) + 1):
                     wait = pacing.claim(_host_of(url), url)
@@ -370,6 +378,7 @@ class AsyncProbeWorker:
                             raise
                         log.info("probe %s retried after %s", url[:200], exc)
                         await asyncio.sleep(delay)
+                batch.secure = batch.secure or "secure" in (response.headers.get("set-cookie") or "").lower()
                 if response.status not in _REDIRECT_STATUSES or hop == follow_cap:
                     break
                 location = response.headers.get("location")
@@ -482,6 +491,8 @@ def _normalized_cookie(cookie: dict[str, Any]) -> dict[str, Any]:
     out.setdefault("httpOnly", False)
     out.setdefault("secure", False)
     out.setdefault("sameSite", "Lax")
+    if trusted_loopback(str(out.get("domain") or "")):
+        out["secure"] = False       # as `scope.with_loopback_cookies`: a browser sends it there
     return out
 
 
