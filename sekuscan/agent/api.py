@@ -31,12 +31,22 @@ log = logging.getLogger("sekuscan.agent.api")
 # socket cannot outlast. See `EngineClient.__init__`.
 READ_CEILING_S = 600.0
 
-#: No connection to the engine is reused past this age. Border equipment on
-#: a strict client network may cut any TCP connection older than a minute or
-#: two, and one keep-alive connection would otherwise carry a whole scan. A
-#: cut mid-request is retried (`cli._call_with_retry`), but a connection that
-#: is never that old is never cut.
+#: Once the network has cut a connection of ours, none is reused past half the
+#: age that one had, and never longer than this. Border equipment on a strict
+#: client network may cut any TCP connection older than a minute or two.
+#:
+#: Only then, because a new connection is not free either: behind a cloud NAT
+#: a machine may have a handful of ports towards the engine, and a closed one
+#: stays blocked for minutes. Replacing the connection every minute left a
+#: scan from a GitHub runner (4 ports, 2026-12-31) waiting for a port for 45
+#: of its first 66 minutes.
 MAX_CONNECTION_AGE_S = 60.0
+#: A connection that died younger than this did not die of its age.
+_MIN_CUT_AGE_S = 45.0
+#: httpx drops a connection idle for 5 s, which is any page load. The TCP
+#: keepalive below looks after an idle one; the server closes it after 180 s.
+_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20,
+                       keepalive_expiry=150.0)
 
 #: TCP keepalive on the engine connection: probe after 30 s of silence, then
 #: every 10 s, and give up after 6 misses. A connection can die without
@@ -178,6 +188,8 @@ class EngineClient:
         #: About this machine, sent when the run completes (see agent/doctor.py).
         self.notes: list[str] = []
         self._timeout = timeout
+        #: how old a connection may get; None until the network cut one
+        self._max_age: Optional[float] = None
         # `proxy=None` leaves httpx reading HTTPS_PROXY/NO_PROXY itself.
         self._proxy = proxy
         self._verify = verify
@@ -195,17 +207,31 @@ class EngineClient:
                 ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
                  "ALL_PROXY", "all_proxy")):
             transport = httpx.HTTPTransport(
-                verify=self._verify, socket_options=_keepalive_options())
+                verify=self._verify, limits=_LIMITS,
+                socket_options=_keepalive_options())
         return httpx.Client(timeout=self._timeout, proxy=self._proxy,
-                            verify=self._verify, transport=transport,
+                            verify=self._verify, transport=transport, limits=_LIMITS,
                             headers={"user-agent": f"sekuscan-agent/{AGENT_VERSION}"})
 
     def _fresh(self) -> httpx.Client:
-        """The client, with its connections recycled once they are old."""
-        if time.monotonic() - self._born > MAX_CONNECTION_AGE_S:
+        """The client, with its connections recycled once they are old, on a
+        network that has shown it cuts old ones."""
+        if self._max_age is not None and time.monotonic() - self._born > self._max_age:
             self._client.close()
             self._client = self._new_client()
         return self._client
+
+    def _lost(self, exc: httpx.HTTPError) -> EngineUnreachable:
+        """The engine did not answer. Learn what that says about connections."""
+        age = time.monotonic() - self._born
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            # No new connection to be had: the last thing to do is to close one.
+            self._max_age = None
+        elif age >= _MIN_CUT_AGE_S:
+            self._max_age = min(MAX_CONNECTION_AGE_S, age / 2)
+        # the next connection starts now, not when this client was made
+        self._born = time.monotonic()
+        return EngineUnreachable(f"engine unreachable: {exc}")
 
     def close(self) -> None:
         self._client.close()
@@ -230,7 +256,7 @@ class EngineClient:
             resp = self._fresh().post(f"{self.base_url}{path}", json=scrub_secrets(json_body),
                                       headers=headers or {})
         except httpx.HTTPError as exc:
-            raise EngineUnreachable(f"engine unreachable: {exc}") from exc
+            raise self._lost(exc) from exc
         if resp.status_code in TRANSIENT_STATUS:
             raise EngineUnreachable(f"engine unreachable: {resp.status_code} {path}")
         if resp.status_code >= 400:
@@ -269,7 +295,7 @@ class EngineClient:
         try:
             resp = self._fresh().get(f"{self.base_url}/v1/runs", headers={"X-API-Key": self.api_key})
         except httpx.HTTPError as exc:
-            raise EngineUnreachable(f"engine unreachable: {exc}") from exc
+            raise self._lost(exc) from exc
         if resp.status_code in (401, 403):
             return False
         if resp.status_code >= 400:
@@ -338,7 +364,7 @@ class EngineClient:
         try:
             resp = self._fresh().get(f"{self.base_url}{path}", headers=self._run_headers())
         except httpx.HTTPError as exc:
-            raise EngineUnreachable(f"engine unreachable: {exc}") from exc
+            raise self._lost(exc) from exc
         if resp.status_code in TRANSIENT_STATUS:
             raise EngineUnreachable(f"engine unreachable: {resp.status_code} {path}")
         if resp.status_code >= 400:
@@ -365,7 +391,7 @@ class EngineClient:
                     for chunk in resp.iter_bytes(1 << 20):
                         fh.write(chunk)
         except httpx.HTTPError as exc:
-            raise EngineUnreachable(f"engine unreachable: {exc}") from exc
+            raise self._lost(exc) from exc
 
 
 def trust_context(ca_cert: Optional[str] = None) -> "ssl.SSLContext":

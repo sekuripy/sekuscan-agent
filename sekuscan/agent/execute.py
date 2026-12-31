@@ -3316,13 +3316,13 @@ def _probe_ws(session: BrowserSession, directive: Directive,
     # second field in every `_probe_ws` result.
     status = 1006 if rejected_after_accept else 101
     elapsed = elapsed_ms()
-    if rejected_after_accept:
-        _pause_after_no_answer(url)
-    else:
-        pause = _rate_limit_pause(_host_of(url), status, {}, url=url)
-        if pause > 0:
-            pacing.note_held(pause)
-            time.sleep(pause)
+    # Closed after the handshake is an answer too: the server is there and did
+    # not like the message. Taken for silence, it cost 10 s per probe, 344 of the
+    # 474 s of one scan (2026-12-31). A server that is gone fails the next handshake.
+    pause = _rate_limit_pause(_host_of(url), 101, {}, url=url)
+    if pause > 0:
+        pacing.note_held(pause)
+        time.sleep(pause)
     probe = ProbeResponse(
         url=url, status=status, ok=True, body_sample=body, body_length=len(reply),
         raw_request=raw_request,

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.41
+
+- A scan from a cloud machine, a GitHub-hosted runner for example, no longer
+  stands still for minutes at a time. The agent opened a new connection to the
+  engine every minute. Such a machine can have only a few outgoing ports for
+  that, and a closed one stays blocked for minutes, so the agent waited for a
+  free one. It now keeps its connection, and replaces it early only on a
+  network that has cut one.
+
+- A server that closes a WebSocket after our message no longer slows the scan
+  down. The agent took it for a server that had stopped answering and waited
+  up to 10 seconds before each following test.
+
 ## 0.2.40
 
 - A scan with a short login password could end early with "unknown directive".
