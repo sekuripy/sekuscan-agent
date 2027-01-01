@@ -26,6 +26,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 from urllib.parse import quote, urldefrag, urljoin, urlparse
 
+from .async_probe import signs_in
 from ..protocol.models import (ActionResult, CAPTURE_PLACEHOLDER, COOKIE_NAME_RE, CaptureRules,
                                Directive, EFFECT_MIN_RISK, ProbeResponse, is_preserve, secret_name)
 from ..protocol import grpcweb
@@ -2361,14 +2362,32 @@ def _pause_after_no_answer(url: str) -> None:
         time.sleep(pause)
 
 
+def _stay_who_we_are(session: BrowserSession, before: list[dict[str, Any]]) -> None:
+    """Put the cookies back that the answer of a tested login has changed (`signs_in`)."""
+    def key(cookie: dict[str, Any]) -> tuple:
+        return cookie.get("name"), cookie.get("domain"), cookie.get("path", "/")
+    old = {key(c): c for c in before}
+    for cookie in session.context.cookies():
+        if (old.get(key(cookie)) or {}).get("value") != cookie.get("value"):
+            session.context.clear_cookies(name=cookie["name"], domain=cookie["domain"], path=cookie.get("path", "/"))
+    now = {key(c) for c in session.context.cookies()}
+    gone = [c for k, c in old.items() if k not in now]
+    if gone:
+        session.context.add_cookies(gone)
+
+
 def _probe_http(session: BrowserSession, directive: Directive,
                 capture: CaptureRules, guard: ScopeGuard,
                 retried: bool = False) -> Outcome:
     fetched: list = []
+    door = not directive.anonymous and directive.auth_profile == "primary" and signs_in(directive.method, directive.url or "")
+    before = session.context.cookies() if door else []
     try:
         outcome = _probe_http_hops(session, directive, capture, guard, retried, fetched)
     finally:
         dispose_responses(fetched)
+        if door:
+            _stay_who_we_are(session, before)
     return _with_spare_token(session, directive, capture, guard, outcome)
 
 

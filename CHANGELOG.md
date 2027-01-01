@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.45
+
+- A test of your login or sign-up form that succeeds no longer signs the scan in
+  as another account. Before, the rest of the scan could run as that account and
+  miss what only yours can reach.
+
 ## 0.2.44
 
 Versions 0.2.42 and 0.2.43 were never built: a file was missing from them. Their

@@ -48,6 +48,7 @@ from . import driver_env, pacing, transient
 from .scope import trusted_loopback, with_loopback_cookies
 from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlparse
+import re
 
 log = logging.getLogger("sekuscan.agent.async_probe")
 
@@ -127,6 +128,19 @@ class _Batch:
             for task in (first, *racing):
                 if not task.done():
                     task.cancel()
+
+
+_DOOR_RE = re.compile(r"(?i)/(?:log[-_]?[io]n|sign[-_]?in|sign[-_]?up|auth|authenticate|sessions?|token|register|registration|join|"
+                      r"otp|2fa|mfa|verify(?:[-_](?:otp|2fa|mfa|code|email))?|(?:create|new)[-_]account)(?:\.\w{2,5})?/?$")
+
+
+def signs_in(method: str, url: str) -> bool:
+    """A test of a login can succeed, and its answer then signs the whole scan in as somebody else.
+
+    Seen on one application: our own test account, made by a test of `/register`, was signed in
+    by the plain request of a test of `/login`; every later test was made by a
+    stranger, and the webhooks of our account answered "Not authorized"."""
+    return (method or "GET").upper() not in ("GET", "HEAD", "OPTIONS") and bool(_DOOR_RE.search(urlparse(url or "").path))
 
 
 class AsyncProbeWorker:
@@ -283,7 +297,8 @@ class AsyncProbeWorker:
         batch = _Batch(len(specs), secure=any(c.get("secure") for c in cookies))
 
         async def run(spec: dict[str, Any]) -> dict[str, Any]:
-            context = await fresh(False) if spec.get("anonymous") else primary
+            context = (await fresh(False) if spec.get("anonymous") else
+                       await fresh(True) if signs_in(spec["method"], spec["url"]) else primary)
             began = time.monotonic()
             result = await self._one(context, spec, scope_check,
                                      credential_check, batch)

@@ -25,6 +25,7 @@ def _session(fetch):
     s.cookies.return_value = []
     s.credentials_allowed = lambda u: u.startswith("http://a.test")
     s.context.request.fetch = fetch
+    s.context.cookies.return_value = []
     return s
 
 
