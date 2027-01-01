@@ -1062,8 +1062,8 @@ def _fill_submit(session: BrowserSession, directive: Directive,
                 ok=False, error="form proof refused: invalid method override"),
                 capture_state=True)
         try:
-            original_form_method = str(
-                form.get_attribute("method") or "GET").upper()
+            named_method = form.get_attribute("method")
+            original_form_method = str(named_method or "GET").upper()
             form.evaluate("(f, method) => { f.method = method; }",
                           override_method)
         except Exception as exc:
@@ -1088,8 +1088,11 @@ def _fill_submit(session: BrowserSession, directive: Directive,
             # early refusal or an exception after the mutation).
             try:
                 # Not the default 15 s: after a login the form is usually gone.
-                form.evaluate("(f, method) => { f.method = method; }",
-                              original_form_method, timeout=500)
+                # A form that named no method gets none back: left as a GET, the
+                # second attempt at a script's login was refused below.
+                form.evaluate("(f, method) => { if (method) f.method = method;"
+                              " else f.removeAttribute('method'); }",
+                              named_method, timeout=500)
             except Exception:
                 pass
 

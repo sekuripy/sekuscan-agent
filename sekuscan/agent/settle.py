@@ -36,6 +36,7 @@ cannot be parsed, an unknown state.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -741,13 +742,28 @@ _INTERACTION_OBSERVE_SCRIPT = """
 """ % _INTERACTION_OBSERVE_PREDICATE.strip()
 
 
+#: The way back of an answer given at the last moment.
+_LATE_ANSWER_MS = 150
+
+
 def _ask(page: Any, script: str, arg: Any, timeout_ms: float) -> Any:
     """`page.evaluate`, but bounded while there is no document to ask: an
     answer whose headers came and whose body did not leaves the page without
-    one, and `page.evaluate` has no timeout."""
-    return page.locator(":root").evaluate(
-        "(root, arg) => (%s)(arg)" % script.strip(), arg,
-        timeout=max(1.0, timeout_ms))
+    one, and `page.evaluate` has no timeout.
+
+    Playwright's own timeout ends with FINDING the root. A script that is
+    started while the browser leaves for an address that does not answer is
+    sometimes never heard of again (1 in 500 on a stalled form), so its answer
+    is waited for here, and not longer than the script itself would take."""
+    script = "(root, arg) => (%s)(arg)" % script.strip()
+    timeout_ms = max(1.0, timeout_ms)
+    root = page.locator(":root")
+    inner = getattr(root, "_impl_obj", None)
+    if inner is None:       # not Playwright's own object
+        return root.evaluate(script, arg, timeout=timeout_ms)
+    return root._sync(asyncio.wait_for(
+        inner.evaluate(script, arg, timeout=timeout_ms),
+        (timeout_ms + _LATE_ANSWER_MS) / 1000.0))
 
 
 def mark_before_interaction(page: Any) -> Optional[str]:

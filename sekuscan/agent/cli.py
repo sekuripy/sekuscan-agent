@@ -48,6 +48,7 @@ from ..protocol.models import (
     AgentCapabilities,
     BatchedResult,
     Credentials,
+    Directive,
     Observation,
     OperatorDatum,
     RunCreateRequest,
@@ -1619,6 +1620,18 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
         run_deadline = (run_started + max_seconds + MAX_SECONDS_GRACE_S
                         if max_seconds else None)
         dead_since: Optional[float] = None
+
+        def _target_answers() -> bool:
+            ask = Directive(id="d_target_check", kind="probe_http", url=target,
+                            reason="does the target itself still answer")
+            if isolated:
+                said = handle.run_directive(ask.model_dump(mode="json"), seq=steps)
+                outcome = (rebuild_outcome(said["outcome"])
+                           if isinstance(said, dict) and "outcome" in said else None)
+            else:
+                outcome = execute(session, ask, guard, run.capture, out, steps, policy)
+            return bool(outcome and outcome.probe and outcome.probe.status)
+
         while True:
             if run_deadline is not None and time.monotonic() >= run_deadline:
                 # worded like the engine's own, which its coverage
@@ -1664,6 +1677,13 @@ def _run_agent(engine: str, api_key: str, target: str, scope: list[str],
                 dead_since = None
             elif dead_since is None:
                 dead_since = time.monotonic()
+            elif (time.monotonic() - dead_since >= UNRESPONSIVE_HOLD_S
+                  and _one_silent_address(trace.recent, target)
+                  and _target_answers()):
+                log.info("only %s does not answer, the target does: going on",
+                         _one_silent_address(trace.recent, target))
+                trace.recent.clear()
+                dead_since = None
             elif time.monotonic() - dead_since >= UNRESPONSIVE_HOLD_S:
                 stop_reason = ("target stopped responding: %d of the last %d "
                                "probes got no response at all (timeout, reset "
@@ -2412,6 +2432,20 @@ def _unresponsive_share(trace: list[dict],
     weighed = list(itertools.islice(
         (ok for ok in verdicts if ok is not None), window))
     return sum(1 for ok in weighed if not ok), len(weighed)
+
+
+def _one_silent_address(trace: Any, target: str) -> str:
+    """The address every unanswered probe went to, if it is one and not the target's own.
+
+    Seen live, a chat in front of a small language model: 12 s and no
+    answer, 43 of the last 50 probes were for it, and the scan of a healthy
+    application ended there with 11 findings fewer.
+    """
+    silent = {"%s%s" % urlsplit(str(entry.get("url") or ""))[1:3]
+              for entry in trace if entry.get("probe_ok") is False}
+    own = "%s%s" % urlsplit(target)[1:3]
+    only = silent.pop() if len(silent) == 1 else ""
+    return "" if only.rstrip("/") == own.rstrip("/") else only
 
 
 def _transport_verdict(directive: Any, probe: Any) -> Optional[bool]:

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.43
+
+- A form whose answer never comes no longer stops the agent. About once in 500
+  such forms it waited forever, and the scan ended only at its time limit.
+
+- One address that hardly ever answers (a chat in front of a language model, a
+  slow export) no longer ends the scan of everything else. Before the agent
+  decides that your application is down, it asks for the start page.
+
+- Signing in gets all its attempts when the login form is sent by a script. After
+  a first failed attempt the agent refused to send the password again.
+
 ## 0.2.42
 
 - New option `--api-spec FILE`: gives the scan your OpenAPI or Swagger file when
