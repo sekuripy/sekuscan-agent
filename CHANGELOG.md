@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.2.43
+## 0.2.44
+
+Versions 0.2.42 and 0.2.43 were never built: a file was missing from them. Their
+changes are in this one.
 
 - A form whose answer never comes no longer stops the agent. About once in 500
   such forms it waited forever, and the scan ended only at its time limit.
