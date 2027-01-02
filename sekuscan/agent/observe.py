@@ -642,8 +642,29 @@ COLLECT_JS = r"""
       }
       const openMatch = html.match(/^<html[^>]*>/i);
       const openTag = openMatch ? openMatch[0] : "";
-      htmlSample = (openTag + headClone.outerHTML + (document.body.outerHTML || "")
-                    + "</html>").slice(0, limits.html_sample_bytes);
+      const whole = openTag + headClone.outerHTML + (document.body.outerHTML || "") + "</html>";
+      htmlSample = whole.slice(0, limits.html_sample_bytes);
+      // A long list shows what the scan stored past the cut. Keep the places that
+      // hold one of its own markers, each from the tag before it to the tag after it.
+      const room = Math.floor(limits.html_sample_bytes / 2);
+      const pieces = [];
+      const seen = new Set();
+      let used = 0;
+      let until = room;
+      for (const hit of whole.slice(room).matchAll(/sks[a-z0-9]{3,12}/g)) {
+        const at = room + hit.index;
+        if (at < until || seen.has(hit[0])) continue;
+        const from = Math.max(until, whole.lastIndexOf("<", at - 120));
+        const close = whole.indexOf(">", at + 120);
+        until = Math.min(close < 0 ? whole.length : close + 1, from + 1000);
+        if (used + until - from > room) break;
+        seen.add(hit[0]);
+        used += until - from;
+        pieces.push(whole.slice(from, until));
+      }
+      if (pieces.length) {
+        htmlSample = whole.slice(0, limits.html_sample_bytes - used) + pieces.join("");
+      }
     } catch (e) { /* keep the plain prefix fallback */ }
   }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.46
+
+- On a long page, the agent now also keeps the parts that show what the scan
+  itself stored. Before, only the start of the page was kept, and a stored
+  script further down was missed.
+
 ## 0.2.45
 
 - A test of your login or sign-up form that succeeds no longer signs the scan in
